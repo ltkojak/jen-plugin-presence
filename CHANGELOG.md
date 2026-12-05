@@ -1,5 +1,17 @@
 # Presence Plugin — Changelog
 
+## [1.3.0] - 2026-12-05
+
+Presence reads Kea's leases through Jen now (Jen 7.3.0) and no longer from Kea's MySQL tables. `requires_jen` is now 7.3.0 and the manifest says `kea_stores`: `sql` and `api`. `plugin_api` (3) is unchanged. No migration.
+
+### Changed: leases come from Jen, so Presence works wherever Kea keeps them
+
+The plugin used to open Kea's database itself and run its own query on the `lease4` table, so it only worked where Kea keeps its leases in MySQL. It now asks Jen for the current leases (all of them, or those of one MAC), and Jen answers the same whether Kea keeps them in MySQL, in PostgreSQL or in a lease file. What a "current" lease is stays Jen's one definition; the plugin no longer spells it. This covers the lookup of a tracked device's address and name, the check that a device still holds another lease when one expires, and the list of devices offered in the Track picker.
+
+Nothing else changes: the same log lines are written when the lease lookup fails, a lookup that cannot be read still counts no device as missed on that pass, and the periodic pass, the sinks and the page behave as in 1.2.10. The lookup of a tracked list now asks Jen once per MAC instead of once for all of them.
+
+You need Jen 7.3.0 or later for this version.
+
 ## [1.2.10] - 2026-11-23
 
 One fix, and three small corrections to the words and the page, from the executing pass on Jen 7.2.0-beta.6 (BI8, its reader's B4) and the reading of that release's notes against its pages (C5, C7, C17). `requires_jen` (5.68.0) and `plugin_api` (3) are unchanged. No migration.

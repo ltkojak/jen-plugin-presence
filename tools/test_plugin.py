@@ -139,7 +139,10 @@ def _stub_jen_plugin_api():
     plugin_api.subscribe = lambda kind, fn: SUBSCRIBED.append(kind)
     plugin_api.register_investigation_provider = lambda *a, **k: INVESTIGATION_CALLS.append((a, k))
     plugin_api.normalize_mac = _stub_normalize_mac
-    plugin_api.ACTIVE_LEASE4 = "state = 0 AND expire > NOW()"
+    plugin_api.leases4 = list
+    plugin_api.leases4_of_subnet = lambda subnet_id: []
+    plugin_api.leases4_of_mac = lambda mac: []
+    plugin_api.reservations4 = list
     _install_gate_api(plugin_api)
     jen_pkg.plugin_api = plugin_api
     sys.modules["jen"] = jen_pkg
@@ -343,66 +346,82 @@ def main():
     check(p._normalize_mac("not-a-mac") == "", "_normalize_mac: garbage is refused, not raised")
 
     # ── _current_ip_hostname / _current_ip_hostname_bulk: expiry + ordering (v1.0.3) ─────
-    class _KeaDB:
-        def __init__(self, rows):
-            self.rows = rows
-            self.statements = []
+    def _lease(mac_hex, ip, hostname="", subnet_id=1):
+        return {"ip": ip, "hostname": hostname, "mac_hex": mac_hex, "subnet_id": subnet_id}
 
-        def cursor(self):
-            return self
+    def _of_mac(rows, mac):
+        """What Jen's leases4_of_mac answers from a list of lease rows: the rows of that hardware address, newest first (list order)."""
+        return [r for r in rows if r["mac_hex"] == mac.replace(":", "").upper()]
 
-        def __enter__(self):
-            return self
+    def _kea_rows(rows, asked=None):
+        """A stand-in for the wrapper `_leases4_of_mac`: answers from `rows`, records every MAC it was asked about in `asked`."""
 
-        def __exit__(self, *a):
-            return False
+        def wrapper(mac):
+            if asked is not None:
+                asked.append(mac)
+            return _of_mac(rows, mac)
 
-        def execute(self, sql, params=()):
-            self.statements.append((sql, params))
+        return wrapper
 
-        def fetchone(self):
-            return self.rows[0] if self.rows else None
+    def _kea_raises(mac):
+        raise RuntimeError("Kea's database is away")
 
-        def fetchall(self):
-            return self.rows
-
-        def close(self):
-            pass
-
-    kdb = _KeaDB([{"ip": "10.1.0.5", "hostname": "phone"}])
-    p._get_kea_db = lambda: kdb
+    asked = []
+    p._leases4_of_mac = _kea_rows([_lease("AABBCCDDEE01", "10.1.0.5", "phone")], asked)
     ip, hostname = p._current_ip_hostname("aa:bb:cc:dd:ee:01")
     check((ip, hostname) == ("10.1.0.5", "phone"), "_current_ip_hostname: still returns the lease's ip/hostname")
     check(
-        "expire > NOW()" in kdb.statements[0][0] and "ORDER BY expire DESC" in kdb.statements[0][0],
-        f"_current_ip_hostname: not-past-expiry and newest-first, same rule as _has_active_lease (got {kdb.statements[0][0]!r})",
+        asked == ["aa:bb:cc:dd:ee:01"],
+        f"_current_ip_hostname: asks Jen for the current leases of that one MAC (got {asked})",
+    )
+    p._leases4_of_mac = _kea_rows(
+        [_lease("AABBCCDDEE01", "10.1.0.9", "newest"), _lease("AABBCCDDEE01", "10.1.0.5", "older")]
+    )
+    check(
+        p._current_ip_hostname("aa:bb:cc:dd:ee:01") == ("10.1.0.9", "newest"),
+        "_current_ip_hostname: of several current leases the first (newest) one is kept",
+    )
+    p._leases4_of_mac = _kea_rows([])
+    check(
+        p._current_ip_hostname("aa:bb:cc:dd:ee:01") == (None, None),
+        "_current_ip_hostname: a MAC with no current lease gives (None, None)",
+    )
+    p._leases4_of_mac = _kea_raises
+    check(
+        p._current_ip_hostname("aa:bb:cc:dd:ee:01") == (None, None),
+        "_current_ip_hostname: a wrapper that raises gives (None, None), never a crash",
     )
 
-    check(p._current_ip_hostname_bulk([]) == {}, "_current_ip_hostname_bulk: no MACs, no query at all")
-    kdb = _KeaDB(
+    p._leases4_of_mac = _kea_raises
+    check(p._current_ip_hostname_bulk([]) == {}, "_current_ip_hostname_bulk: no MACs, no lookup at all")
+    asked = []
+    p._leases4_of_mac = _kea_rows([], asked)
+    p._current_ip_hostname_bulk([])
+    p._current_ip_hostname_bulk(["", None])
+    check(asked == [], "_current_ip_hostname_bulk: no MACs, nothing is asked of Jen")
+    asked = []
+    p._leases4_of_mac = _kea_rows(
         [
-            # aa:...:01 has two active leases; ORDER BY expire DESC means the FIRST row per MAC wins
-            {"mac_hex": "AABBCCDDEE01", "ip": "10.1.0.9", "hostname": "newest"},
-            {"mac_hex": "AABBCCDDEE01", "ip": "10.1.0.5", "hostname": "older"},
-            {"mac_hex": "AABBCCDDEE02", "ip": "10.1.0.6", "hostname": "phone2"},
-        ]
+            # aa:...:01 has two current leases; the newest first means the FIRST row per MAC wins
+            _lease("AABBCCDDEE01", "10.1.0.9", "newest"),
+            _lease("AABBCCDDEE01", "10.1.0.5", "older"),
+            _lease("AABBCCDDEE02", "10.1.0.6", "phone2"),
+        ],
+        asked,
     )
-    p._get_kea_db = lambda: kdb
     got = p._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"])
     check(
         got == {"aa:bb:cc:dd:ee:01": ("10.1.0.9", "newest"), "aa:bb:cc:dd:ee:02": ("10.1.0.6", "phone2")},
-        f"_current_ip_hostname_bulk: ONE query for every MAC, the newest lease per MAC, a MAC with none is absent (got {got})",
+        f"_current_ip_hostname_bulk: the newest lease per MAC, a MAC with none is absent (got {got})",
     )
     check(
-        len(kdb.statements) == 1,
-        f"_current_ip_hostname_bulk: exactly one query for three MACs (got {len(kdb.statements)})",
+        asked == ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"],
+        f"_current_ip_hostname_bulk: one lookup per MAC, three for three MACs (got {asked})",
     )
-    kdb2 = _KeaDB([])
-    kdb2.cursor = lambda: (_ for _ in ()).throw(RuntimeError("down"))
-    p._get_kea_db = lambda: kdb2
+    p._leases4_of_mac = _kea_raises
     check(
         p._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:01"]) == {},
-        "_current_ip_hostname_bulk: an unreadable lease table degrades to an empty map, never raises",
+        "_current_ip_hostname_bulk: an unreadable lease store degrades to an empty map, never raises",
     )
     try:
         p._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:01"], strict=True)
@@ -411,12 +430,60 @@ def main():
         strict_raised = True
     check(
         strict_raised,
-        "_current_ip_hostname_bulk (BG2): asked strictly, an unreadable lease table raises _LeaseLookupFailed, not an empty map",
+        "_current_ip_hostname_bulk (BG2): asked strictly, an unreadable lease store raises _LeaseLookupFailed, not an empty map",
     )
     check(
         p._current_ip_hostname_bulk([], strict=True) == {},
-        "_current_ip_hostname_bulk (BG2): asked strictly about no MACs, the answer is still an empty map and no query",
+        "_current_ip_hostname_bulk (BG2): asked strictly about no MACs, the answer is still an empty map and no lookup",
     )
+
+    # a lookup that fails on the SECOND MAC is the whole lookup failing: no half answer
+    def _second_fails(mac):
+        if mac.endswith("02"):
+            raise RuntimeError("Kea stopped answering")
+        return _of_mac([_lease("AABBCCDDEE01", "10.1.0.9", "newest")], mac)
+
+    p._leases4_of_mac = _second_fails
+    check(
+        p._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]) == {},
+        "_current_ip_hostname_bulk: a lookup that fails part way answers {}, not the part that worked",
+    )
+    try:
+        p._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"], strict=True)
+        strict_raised = False
+    except p._LeaseLookupFailed:
+        strict_raised = True
+    check(strict_raised, "_current_ip_hostname_bulk: a lookup that fails part way raises when strict")
+
+    # ── _candidate_hosts: the lease rows are filtered as the SQL filtered them (Q271) ───────────────────────────
+    saved_get_db, saved_can = p._get_db, p._can
+    p._get_db = lambda: (_ for _ in ()).throw(RuntimeError("jen db away"))  # only the leases are under test here
+    p._can = lambda sid: True
+    p._leases4 = lambda: [
+        _lease("AABBCCDDEE01", "10.1.0.5", "kept", 3),
+        _lease("", "10.1.0.6", "no hardware address", 3),
+        _lease("AABBCC", "10.1.0.7", "not an Ethernet address", 3),
+        _lease("AABBCCDDEE01", "10.1.0.8", "the same MAC again", 3),
+    ]
+    got = p._candidate_hosts()
+    check(
+        got == [{"mac": "aa:bb:cc:dd:ee:01", "label": "kept", "subnet_id": 3}],
+        f"_candidate_hosts: a lease with no hardware address or not twelve digits is dropped, a MAC is listed once (got {got})",
+    )
+
+    def _leases_raise():
+        raise RuntimeError("Kea's database is away")
+
+    p._leases4 = _leases_raise
+    check(p._candidate_hosts() == [], "_candidate_hosts: a wrapper that raises gives the empty list, never a crash")
+    p._get_db, p._can = saved_get_db, saved_can
+
+    # ── _has_active_lease: any current lease of the MAC counts ───────────────────────────────────────────────────
+    p._leases4_of_mac = _kea_rows([_lease("AABBCCDDEE01", "10.1.0.5")])
+    check(p._has_active_lease("aa:bb:cc:dd:ee:01") is True, "_has_active_lease: one current lease -> True")
+    check(p._has_active_lease("aa:bb:cc:dd:ee:02") is False, "_has_active_lease: no current lease -> False")
+    p._leases4_of_mac = _kea_raises
+    check(p._has_active_lease("aa:bb:cc:dd:ee:01") is False, "_has_active_lease: a wrapper that raises gives False")
 
     # ── write gate — viewers can look at Presence but not change it ─────────
     p.current_user.role = "viewer"
@@ -646,7 +713,6 @@ def main():
     jen_api = types.ModuleType("jen.plugin_api")
     jen_api.encrypt_secret = lambda s: "enc:" + s
     jen_api.normalize_mac = _stub_normalize_mac
-    jen_api.ACTIVE_LEASE4 = "state = 0 AND expire > NOW()"
     sys.modules["jen"] = types.ModuleType("jen")
     sys.modules["jen.plugin_api"] = jen_api
     sys.modules["jen"].plugin_api = jen_api
@@ -931,22 +997,20 @@ def main():
 
     # the two-leases case: one of two leases ending leaves the device online
     for n, expect in ((2, True), (1, True), (0, False)):
-        kfdb = FakeDB([{"n": n}])
-        fresh._get_kea_db = lambda kfdb=kfdb: kfdb
+        rows = [{"ip": f"10.1.0.{i + 5}", "hostname": "", "mac_hex": "AABBCCDDEE01", "subnet_id": 1} for i in range(n)]
+        fresh._leases4_of_mac = lambda mac, rows=rows: rows
         check(
             fresh._has_active_lease("aa:bb:cc:dd:ee:01") is expect,
             f"_has_active_lease: {n} active lease(s) -> {expect}",
         )
-        check(
-            "expire > NOW()" in kfdb.statements[0][1],
-            "_has_active_lease: active means state 0 AND not past its expiry - Jen's own definition",
-        )
-    kfdb = FakeDB()
-    kfdb.cursor = lambda: (_ for _ in ()).throw(RuntimeError("down"))
-    fresh._get_kea_db = lambda: kfdb
+
+    def _kea_down(mac):
+        raise RuntimeError("down")
+
+    fresh._leases4_of_mac = _kea_down
     check(
         fresh._has_active_lease("aa:bb:cc:dd:ee:01") is False,
-        "_has_active_lease: an unreadable lease table falls back to 'no other lease'",
+        "_has_active_lease: an unreadable lease store falls back to 'no other lease'",
     )
 
     # the subnet comes from Jen's ONE precedence
@@ -1675,32 +1739,38 @@ def main():
         )
     p.request = None
 
-    # ── 1.2.3: every lease query asks for a CURRENT lease (Jen's ACTIVE_LEASE4, never a bare state = 0) ──
+    # ── 1.2.3 (Q271): the plugin reads no Kea table and spells no current-lease predicate: Jen answers it ──────────
     q = load_plugin()
     _stub_jen_plugin_api()
     src = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
+    for forbidden in ("lease4", "FROM hosts", "get_kea_db", "ACTIVE_LEASE4"):
+        check(forbidden not in src, f"the plugin source contains none of {forbidden!r}: it reads Kea only through Jen")
     check(
         "state=0" not in src and "state = 0" not in src,
         "the plugin never spells the current-lease predicate itself",
     )
-    current = "state = 0 AND expire > NOW()"
-    kdb = FakeDB([{"ip": "10.0.0.8", "hostname": "tv"}])
-    q._get_kea_db = lambda: kdb
+    top_level = [line for line in src.splitlines() if line.startswith(("from jen", "import jen"))]
     check(
-        q._current_ip_hostname("aa:bb:cc:dd:ee:08") == ("10.0.0.8", "tv"),
-        "_current_ip_hostname: the row is read as before",
+        top_level == ["from jen.plugin_api import is_admin_or_above, is_superadmin, require_write"],
+        f"the plugin's top level imports from jen only the role gates it always did; the lease functions import lazily (got {top_level})",
     )
-    check(current in kdb.statements[0][1], "_current_ip_hostname: asks for a current lease")
-    kdb = FakeDB([[{"mac_hex": "AABBCCDDEE08", "ip": "10.0.0.8", "hostname": "tv"}]])
-    q._get_kea_db = lambda: kdb
-    q._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:08"])
-    check(current in kdb.statements[0][1], "_current_ip_hostname_bulk: asks for a current lease")
-    kdb = FakeDB([{"n": 1}])
-    q._get_kea_db = lambda: kdb
+    import jen.plugin_api as _api  # the stub: the wrappers import from it lazily
+
+    calls = []
+    _api.leases4 = lambda: calls.append(("leases4",)) or [_lease("AABBCCDDEE08", "10.0.0.8", "tv")]
+    _api.leases4_of_mac = lambda mac: (
+        calls.append(("leases4_of_mac", mac)) or [_lease("AABBCCDDEE08", "10.0.0.8", "tv")]
+    )
     check(
-        q._has_active_lease("aa:bb:cc:dd:ee:08") is True and current in kdb.statements[0][1],
-        "_has_active_lease: asks for a current lease",
+        q._current_ip_hostname("aa:bb:cc:dd:ee:08") == ("10.0.0.8", "tv")
+        and calls == [("leases4_of_mac", "aa:bb:cc:dd:ee:08")],
+        f"_current_ip_hostname: asks Jen's leases4_of_mac, with the MAC as given (got {calls})",
     )
+    check(
+        q._leases4() == [_lease("AABBCCDDEE08", "10.0.0.8", "tv")] and calls[-1] == ("leases4",),
+        "_leases4: the lazy wrapper answers what Jen's leases4 answers",
+    )
+    check(q._has_active_lease("aa:bb:cc:dd:ee:08") is True, "_has_active_lease: asks Jen and a current lease counts")
 
     # ── 1.2.5: every tracked row carries the Investigate action (Jen's macro) ─────────────────────────────────────
     page = pathlib.Path(ROOT, "templates", "presence", "index.html").read_text(encoding="utf-8")
@@ -1862,7 +1932,7 @@ def main():
     def lease_world(devices, kea, passes, shown=(), absent=()):
         """The real `_neighbor_tick`, `_confirmed_by_probe` and `_current_ip_hostname_bulk`, `passes` times. `devices` is {mac: address};
         every one of them answers when it is asked, the ones in `shown` are REACHABLE on the first read already, and the ones in
-        `absent` hold no lease. `kea` is what `_get_kea_db` does: only the databases, the sender and `ip neigh` are stood in.
+        `absent` hold no lease. `kea` is what the lease store does with the rows (answers them, or raises): only the databases, the sender and `ip neigh` are stood in.
         Returns (transitions, the state store, the addresses that were sent to)."""
         w = load_plugin()
         moved, sent, tables = [], [], []
@@ -1902,12 +1972,15 @@ def main():
         w._ip_binary = lambda: "ip"
         w._local_networks = lambda ip_bin: nets
         w._local_macs = lambda tracked, local_nets: set(tracked)
-        w._get_kea_db = lambda: kea(
-            [
-                {"mac_hex": mac.replace(":", "").upper(), "ip": ip, "hostname": ""}
-                for mac, ip in devices.items()
-                if mac not in absent
-            ]
+        w._leases4_of_mac = lambda mac: _of_mac(
+            kea(
+                [
+                    {"mac_hex": m.replace(":", "").upper(), "ip": ip, "hostname": "", "subnet_id": 1}
+                    for m, ip in devices.items()
+                    if m not in absent
+                ]
+            ),
+            mac,
         )
         w._send_probes = _send
         w._PROBE_WAIT_S = 0
@@ -1918,6 +1991,9 @@ def main():
             tables[:] = [_first_read()]
             w._neighbor_tick()
         return moved, store, sent
+
+    def _kea_answers(rows):
+        return rows
 
     def _kea_away(rows):
         raise RuntimeError("Kea's database is away")
@@ -1940,12 +2016,12 @@ def main():
         and {w[1] for w in store.writes} == {"aa:bb:cc:dd:ee:0b"},
         f"_neighbor_tick (BG2): with the lease lookup failing, a device the first read shows is still marked seen, and only it is written (got {store.writes})",
     )
-    moved, store, sent = lease_world(ten, _KeaDB, 3, absent={"aa:bb:cc:dd:ee:0a"})
+    moved, store, sent = lease_world(ten, _kea_answers, 3, absent={"aa:bb:cc:dd:ee:0a"})
     check(
         moved == [("aa:bb:cc:dd:ee:0a", False)] and "10.1.0.10" not in sent and len(sent) == 27,
         f"_neighbor_tick (BG2): when the lookup ANSWERED, a device with no lease is a miss as before and is offline at its third (got {moved}, {len(sent)} sent)",
     )
-    moved, store, sent = lease_world(ten, _KeaDB, 1, absent={"aa:bb:cc:dd:ee:0a"})
+    moved, store, sent = lease_world(ten, _kea_answers, 1, absent={"aa:bb:cc:dd:ee:0a"})
     check(
         [mac for mac, row in store.state.items() if row["misses"]] == ["aa:bb:cc:dd:ee:0a"]
         and store.state["aa:bb:cc:dd:ee:0a"]["misses"] == 1,
@@ -2104,9 +2180,9 @@ def main():
         w._ip_binary = lambda: "ip"
         w._local_networks = lambda ip_bin: nets
         w._local_macs = lambda tracked, local_nets: set(tracked)
-        w._get_kea_db = lambda: _KeaDB(
+        w._leases4_of_mac = _kea_rows(
             [
-                {"mac_hex": mac.replace(":", "").upper(), "ip": ip, "hostname": ""}
+                {"mac_hex": mac.replace(":", "").upper(), "ip": ip, "hostname": "", "subnet_id": 1}
                 for mac, ip in devices.items()
                 if mac not in absent
             ]
@@ -2216,8 +2292,11 @@ def main():
         w._ip_binary = lambda: "ip"
         w._local_networks = lambda ip_bin: nets
         w._local_macs = lambda tracked, local_nets: set(tracked)
-        w._get_kea_db = lambda: _KeaDB(
-            [{"mac_hex": mac.replace(":", "").upper(), "ip": ip, "hostname": ""} for mac, ip in devices.items()]
+        w._leases4_of_mac = _kea_rows(
+            [
+                {"mac_hex": mac.replace(":", "").upper(), "ip": ip, "hostname": "", "subnet_id": 1}
+                for mac, ip in devices.items()
+            ]
         )
         w.socket = types.SimpleNamespace(AF_INET=2, SOCK_DGRAM=2, socket=lambda *a: _Socket())
         w.time = types.SimpleNamespace(sleep=slept.append)

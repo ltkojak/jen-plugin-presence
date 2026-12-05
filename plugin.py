@@ -442,17 +442,16 @@ def _get_db():
     return get_jen_db()
 
 
-def _get_kea_db():
-    from jen.plugin_api import get_kea_db
+def _leases4():
+    from jen.plugin_api import leases4
 
-    return get_kea_db()
+    return leases4()
 
 
-def _active_lease4():
-    """Jen's one definition of a CURRENT lease (state 0 AND not past its expiry) - never spelled here (Jen 5.68.0, Q153)."""
-    from jen.plugin_api import ACTIVE_LEASE4
+def _leases4_of_mac(mac):
+    from jen.plugin_api import leases4_of_mac
 
-    return ACTIVE_LEASE4
+    return leases4_of_mac(mac)
 
 
 def _can(subnet_id):
@@ -506,27 +505,14 @@ def _current_ip_hostname(mac):
     """Best-effort current IP/hostname for a tracked MAC, from an
     active lease. Never raises — presence still publishes without
     this context if it fails."""
-    hex_mac = mac.replace(":", "").upper()
-    kdb = None
     try:
-        kdb = _get_kea_db()
-        with kdb.cursor() as cur:
-            # v1.0.3 — this used to have no expiry check and no ORDER BY: a past-expiry row (state
-            # is only updated on the next lease event) or an arbitrary one among several could win.
-            # Same rule _has_active_lease applies, plus the newest lease first.
-            cur.execute(
-                f"SELECT inet_ntoa(address) AS ip, hostname FROM lease4 WHERE HEX(hwaddr)=%s AND {_active_lease4()} "
-                "ORDER BY expire DESC LIMIT 1",  # nosec B608 - a fixed constant, every value is bound
-                (hex_mac,),
-            )
-            row = cur.fetchone()
-            if row:
-                return row.get("ip"), row.get("hostname")
+        # v1.0.3 - the newest current lease first (a past-expiry row or an arbitrary one among several used to be able to win).
+        rows = _leases4_of_mac(mac)
+        if rows:
+            row = rows[0]
+            return row.get("ip"), row.get("hostname")
     except Exception as e:
         logger.warning(f"Presence: lease lookup for {mac} failed: {e}")
-    finally:
-        if kdb:
-            kdb.close()
     return None, None
 
 
@@ -537,7 +523,7 @@ class _LeaseLookupFailed(Exception):
 
 def _current_ip_hostname_bulk(macs, strict=False):
     """{mac: (ip, hostname)} for every MAC in `macs` that currently holds an active lease, in ONE
-    query — `_local_macs` (behind both the neighbor pass and every page render of the tracked
+    pass (one read per MAC through Jen since 1.3.0; one query before) — `_local_macs` (behind both the neighbor pass and every page render of the tracked
     list) used to call `_current_ip_hostname` once per tracked MAC. Same rule as that function
     (state 0, not past expiry, newest lease wins); a MAC with no active lease is simply absent
     from the result rather than mapped to (None, None).
@@ -548,33 +534,18 @@ def _current_ip_hostname_bulk(macs, strict=False):
     macs = [m for m in macs if m]
     if not macs:
         return {}
-    hex_macs = [m.replace(":", "").upper() for m in macs]
-    by_hex = dict(zip(hex_macs, macs, strict=False))
-    placeholders = ",".join(["%s"] * len(hex_macs))
-    kdb = None
     try:
-        kdb = _get_kea_db()
-        with kdb.cursor() as cur:
-            cur.execute(
-                f"SELECT HEX(hwaddr) AS mac_hex, inet_ntoa(address) AS ip, hostname FROM lease4 "
-                f"WHERE HEX(hwaddr) IN ({placeholders}) AND {_active_lease4()} "
-                "ORDER BY expire DESC",  # nosec B608 - only `%s` placeholders are interpolated; every value is bound
-                tuple(hex_macs),
-            )
-            out = {}
-            for row in cur.fetchall():
-                mac = by_hex.get(row["mac_hex"])
-                if mac and mac not in out:  # ORDER BY expire DESC: the first row seen per MAC is the one to keep
-                    out[mac] = (row.get("ip"), row.get("hostname"))
-            return out
+        out = {}
+        for mac in macs:
+            rows = _leases4_of_mac(mac)  # the newest current lease first: the first row per MAC is the one to keep
+            if rows:
+                out[mac] = (rows[0].get("ip"), rows[0].get("hostname"))
+        return out
     except Exception as e:
         logger.warning(f"Presence: bulk lease lookup failed: {e}")
         if strict:
             raise _LeaseLookupFailed() from e
         return {}
-    finally:
-        if kdb:
-            kdb.close()
 
 
 # ── Candidates for the Track picker ──────────────────────────────────────────
@@ -601,30 +572,20 @@ def _candidate_hosts():
         if db:
             db.close()
 
-    kdb = None
     try:
-        kdb = _get_kea_db()
-        with kdb.cursor() as cur:
-            cur.execute(
-                "SELECT inet_ntoa(address) AS ip, hostname, HEX(hwaddr) AS mac_hex, subnet_id "
-                f"FROM lease4 WHERE {_active_lease4()} AND hwaddr IS NOT NULL"  # nosec B608 - a fixed constant
-            )
-            for row in cur.fetchall():
-                hex_mac = row.get("mac_hex") or ""
-                if len(hex_mac) != 12:
-                    continue
-                mac = ":".join(hex_mac[i : i + 2] for i in range(0, 12, 2)).lower()
-                sid = row.get("subnet_id")
-                if not _can(sid):
-                    continue
-                if any(c["mac"] == mac for c in out):
-                    continue
-                out.append({"mac": mac, "label": row.get("hostname") or "", "subnet_id": sid})
+        for row in _leases4():
+            hex_mac = row.get("mac_hex") or ""
+            if len(hex_mac) != 12:
+                continue
+            mac = ":".join(hex_mac[i : i + 2] for i in range(0, 12, 2)).lower()
+            sid = row.get("subnet_id")
+            if not _can(sid):
+                continue
+            if any(c["mac"] == mac for c in out):
+                continue
+            out.append({"mac": mac, "label": row.get("hostname") or "", "subnet_id": sid})
     except Exception as e:
         logger.warning(f"Presence: lease candidates failed: {e}")
-    finally:
-        if kdb:
-            kdb.close()
     return out
 
 
@@ -940,23 +901,11 @@ def _recorded_online(mac):
 def _has_active_lease(mac):
     """Does Kea still hold an active lease (state 0, not past its expiry - Jen's own definition of
     active) for this MAC? An unreadable lease table counts as "no": the old behaviour."""
-    hex_mac = mac.replace(":", "").upper()
-    kdb = None
     try:
-        kdb = _get_kea_db()
-        with kdb.cursor() as cur:
-            cur.execute(
-                f"SELECT COUNT(*) AS n FROM lease4 WHERE HEX(hwaddr)=%s AND {_active_lease4()}",  # nosec B608 - a fixed constant
-                (hex_mac,),
-            )
-            row = cur.fetchone()
-            return bool(row and row["n"])
+        return bool(_leases4_of_mac(mac))
     except Exception as e:
         logger.warning(f"Presence: could not check {mac} for another active lease: {e}")
         return False
-    finally:
-        if kdb:
-            kdb.close()
 
 
 def _on_lease_event(event):

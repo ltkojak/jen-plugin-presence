@@ -1,10 +1,11 @@
 {
   "id": "presence",
   "name": "Presence",
-  "version": "1.2.10",
+  "version": "1.3.0",
   "description": "Publishes tracked devices' online/offline state to Home Assistant (webhook), MQTT, or any HTTP endpoint, so the house can react to a phone joining or leaving. Opt-in per MAC — nothing is published for a device you haven't chosen to track.",
   "author": "Matthew Thibodeau",
-  "requires_jen": "5.68.0",
+  "requires_jen": "7.3.0",
+  "kea_stores": ["sql", "api"],
   "plugin_api": 3,
   "tags": [
     "network",
