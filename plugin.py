@@ -454,6 +454,20 @@ def _leases4_of_mac(mac):
     return leases4_of_mac(mac)
 
 
+def _mac_hex(mac):
+    """A hardware address as twelve hex digits in capitals, the key `jen.plugin_api.leases4_of_macs` answers by."""
+    return str(mac).replace(":", "").replace("-", "").upper()
+
+
+def _leases4_of_macs(macs):
+    """{mac_hex: [lease, ...]} for every address of `macs` that holds a current lease, newest first. Raises when the store cannot be read."""
+    try:
+        from jen.plugin_api import leases4_of_macs
+    except ImportError:  # Jen 7.3.0-beta.7: the per-address read is all it has
+        return {_mac_hex(mac): rows for mac in macs if (rows := _leases4_of_mac(mac))}
+    return leases4_of_macs(macs)
+
+
 def _can(subnet_id):
     """May the session user act on something in `subnet_id`? None ("no attributable
     subnet") is for unrestricted users only — plugin_api decides (v5.65.2)."""
@@ -523,7 +537,7 @@ class _LeaseLookupFailed(Exception):
 
 def _current_ip_hostname_bulk(macs, strict=False):
     """{mac: (ip, hostname)} for every MAC in `macs` that currently holds an active lease, in ONE
-    pass (one read per MAC through Jen since 1.3.0; one query before) — `_local_macs` (behind both the neighbor pass and every page render of the tracked
+    pass (one read of Jen for all of them since 1.3.1; one read per MAC in 1.3.0) — `_local_macs` (behind both the neighbor pass and every page render of the tracked
     list) used to call `_current_ip_hostname` once per tracked MAC. Same rule as that function
     (state 0, not past expiry, newest lease wins); a MAC with no active lease is simply absent
     from the result rather than mapped to (None, None).
@@ -535,9 +549,10 @@ def _current_ip_hostname_bulk(macs, strict=False):
     if not macs:
         return {}
     try:
+        by_hex = _leases4_of_macs(macs)  # the newest current lease first: the first row per MAC is the one to keep
         out = {}
         for mac in macs:
-            rows = _leases4_of_mac(mac)  # the newest current lease first: the first row per MAC is the one to keep
+            rows = by_hex.get(_mac_hex(mac))
             if rows:
                 out[mac] = (rows[0].get("ip"), rows[0].get("hostname"))
         return out
@@ -631,6 +646,20 @@ def _mqtt_publish(mqtt_info, username, password, client_id, messages):
 # ── HTTP sinks (impure: urllib only) ─────────────────────────────────────────────
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is never followed: the request carries a credential that belongs to the configured address alone."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_no_redirect(req, timeout, context):
+    handlers = [_NoRedirect()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
 def _http_post_json(url, body, bearer=None):
     if not valid_http_url(url):
         raise _PresenceError("sink URL must be http:// or https://")
@@ -641,12 +670,16 @@ def _http_post_json(url, body, bearer=None):
     req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     ctx = ssl.create_default_context() if url.startswith("https://") else None
     try:
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S, context=ctx) as resp:
+        with _open_no_redirect(req, _HTTP_TIMEOUT_S, ctx) as resp:
             status = resp.status
     except urllib.error.HTTPError as e:
         status = e.code
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise _PresenceError(str(e)[:200]) from e
+    if 300 <= status < 400:
+        raise _PresenceError(
+            f"The endpoint answered with a redirect (HTTP {status}). Jen does not follow a redirect: check the sink's address."
+        )
     if status >= 400:
         raise _PresenceError(f"HTTP {status}")
 
@@ -900,12 +933,13 @@ def _recorded_online(mac):
 
 def _has_active_lease(mac):
     """Does Kea still hold an active lease (state 0, not past its expiry - Jen's own definition of
-    active) for this MAC? An unreadable lease table counts as "no": the old behaviour."""
+    active) for this MAC? An unreadable lease store counts as "yes" (1.3.1): the caller then leaves the
+    recorded state alone, and the next neighbor pass or lease event decides, rather than marking the client away."""
     try:
         return bool(_leases4_of_mac(mac))
     except Exception as e:
         logger.warning(f"Presence: could not check {mac} for another active lease: {e}")
-        return False
+        return True
 
 
 def _on_lease_event(event):

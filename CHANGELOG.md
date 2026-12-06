@@ -1,5 +1,21 @@
 # Presence Plugin — Changelog
 
+## [1.3.1] - 2026-12-06
+
+Three fixes from an outside review of 1.3.0. `requires_jen` (7.3.0) and `plugin_api` (3) are unchanged. No migration.
+
+### Fixed: one lease read for all tracked clients
+
+1.3.0 asked Jen for the current leases of each tracked client one at a time, so a list of a thousand clients meant a thousand reads on every page render and every neighbor pass. Presence now asks once for all of them and reads each client's newest lease from the answer. This uses a read that Jen adds in 7.3.0-beta.8; on Jen 7.3.0-beta.7 Presence falls back to the one-by-one read and gives the same answers. When the single read cannot be made, a pass still counts no device as missed, as before.
+
+### Fixed: a redirect is never followed
+
+A destination (the Home Assistant webhook or a generic HTTP endpoint) that answered with a redirect used to be followed, and the request, including the bearer token you saved with the destination, was sent again to the address in the redirect. Presence now treats a redirect as a failed publish: nothing is sent to the new address, and the destination shows "The endpoint answered with a redirect (HTTP 301). Jen does not follow a redirect: check the sink's address." (with the code it received). If a destination of yours has moved, change its address.
+
+### Fixed: an unreadable lease store marks nobody away
+
+When a lease expired and Presence could not read Kea's leases to check whether the device still holds another one, it took that as "no lease" and marked the device away. A stopped Kea could therefore mark a device away on an expiry event. Presence now leaves the recorded state alone when the leases cannot be read, and the next neighbor pass or lease event decides.
+
 ## [1.3.0] - 2026-12-05
 
 Presence reads Kea's leases through Jen now (Jen 7.3.0) and no longer from Kea's MySQL tables. `requires_jen` is now 7.3.0 and the manifest says `kea_stores`: `sql` and `api`. `plugin_api` (3) is unchanged. No migration.

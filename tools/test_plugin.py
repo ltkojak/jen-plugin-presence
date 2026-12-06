@@ -483,7 +483,10 @@ def main():
     check(p._has_active_lease("aa:bb:cc:dd:ee:01") is True, "_has_active_lease: one current lease -> True")
     check(p._has_active_lease("aa:bb:cc:dd:ee:02") is False, "_has_active_lease: no current lease -> False")
     p._leases4_of_mac = _kea_raises
-    check(p._has_active_lease("aa:bb:cc:dd:ee:01") is False, "_has_active_lease: a wrapper that raises gives False")
+    check(
+        p._has_active_lease("aa:bb:cc:dd:ee:01") is True,
+        "_has_active_lease: a wrapper that raises gives True (1.3.1: an unreadable store marks nobody away)",
+    )
 
     # ── write gate — viewers can look at Presence but not change it ─────────
     p.current_user.role = "viewer"
@@ -711,6 +714,7 @@ def main():
         ),
     )
     jen_api = types.ModuleType("jen.plugin_api")
+    jen_api.leases4_of_macs = lambda macs: {}
     jen_api.encrypt_secret = lambda s: "enc:" + s
     jen_api.normalize_mac = _stub_normalize_mac
     sys.modules["jen"] = types.ModuleType("jen")
@@ -1009,12 +1013,13 @@ def main():
 
     fresh._leases4_of_mac = _kea_down
     check(
-        fresh._has_active_lease("aa:bb:cc:dd:ee:01") is False,
-        "_has_active_lease: an unreadable lease store falls back to 'no other lease'",
+        fresh._has_active_lease("aa:bb:cc:dd:ee:01") is True,
+        "_has_active_lease: an unreadable lease store answers 'a lease may exist' (1.3.1), so the client is left as recorded",
     )
 
     # the subnet comes from Jen's ONE precedence
     jen_api = types.ModuleType("jen.plugin_api")
+    jen_api.leases4_of_macs = lambda macs: {}
     jen_api.client_subnet_for_mac = lambda mac: {"aa:bb:cc:dd:ee:09": 4}.get(mac)
     jen_api.normalize_mac = _stub_normalize_mac
     sys.modules["jen"] = types.ModuleType("jen")
@@ -2489,6 +2494,251 @@ def main():
         p._require_superadmin() is False
         and refused == [("Destinations are global integration settings: only a superadmin can change them.", "error")],
         f"_require_superadmin: an admin who is not a superadmin is told destinations are a superadmin's (got {refused})",
+    )
+
+    # ── 1.3.1: a redirect is never followed (a real local server pair, no mocked urlopen) ────────────────────────
+    import http.server
+    import threading as _threading
+
+    class _Recorder(http.server.BaseHTTPRequestHandler):
+        """Records every request into `self.server.seen` ([(method, path, headers dict)]); answers `self.server.code`
+        (a redirect to `self.server.location`, or a plain status)."""
+
+        def _answer(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.server.seen.append((self.command, self.path, dict(self.headers.items())))
+            code = self.server.code
+            self.send_response(code)
+            if 300 <= code < 400 and self.server.location:
+                self.send_header("Location", self.server.location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _answer
+
+        def log_message(self, *args):
+            pass
+
+    def _serve(code, location=None):
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+        srv.seen, srv.code, srv.location = [], code, location
+        _threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    rp = load_plugin()
+    secret_marker = "SYNTHETIC_TEST_SECRET"
+    for code in (301, 302, 303, 307, 308):
+        for b_host in ("127.0.0.1", "localhost"):
+            srv_b = _serve(200)
+            srv_a = _serve(code, f"http://{b_host}:{srv_b.server_address[1]}/landed")
+            url = f"http://127.0.0.1:{srv_a.server_address[1]}/hook"
+            try:
+                rp._http_post_json(url, {"mac": "aa:bb:cc:dd:ee:01"}, secret_marker)
+                raised = ""
+            except rp._PresenceError as e:
+                raised = str(e)
+            check(
+                raised
+                == f"The endpoint answered with a redirect (HTTP {code}). Jen does not follow a redirect: check the sink's address."
+                and "landed" not in raised
+                and len(srv_a.seen) == 1
+                and srv_b.seen == [],
+                f"_http_post_json: a {code} to {b_host} fails the publish with the plain sentence and the target gets ZERO requests (got {raised!r}, A {len(srv_a.seen)}, B {len(srv_b.seen)})",
+            )
+            srv_a.shutdown()
+            srv_b.shutdown()
+    srv_a = _serve(204)
+    rp._http_post_json(f"http://127.0.0.1:{srv_a.server_address[1]}/hook", {"x": 1}, secret_marker)
+    check(
+        len(srv_a.seen) == 1 and srv_a.seen[0][2].get("Authorization") == f"Bearer {secret_marker}",
+        "_http_post_json: a direct 2xx still works and the server saw the Authorization header",
+    )
+    srv_a.shutdown()
+    srv_a = _serve(500)
+    try:
+        rp._http_post_json(f"http://127.0.0.1:{srv_a.server_address[1]}/hook", {"x": 1})
+        failed_500 = ""
+    except rp._PresenceError as e:
+        failed_500 = str(e)
+    check(failed_500 == "HTTP 500", f"_http_post_json: a 500 still fails as 'HTTP 500' (got {failed_500!r})")
+    srv_a.shutdown()
+
+    # through the sink's own send function and the publish worker: a redirect is a recorded failed publish
+    sink_jen = types.ModuleType("jen.plugin_api")
+    sink_jen.decrypt_secret = lambda blob: secret_marker
+    sink_jen.normalize_mac = _stub_normalize_mac
+    sys.modules["jen"] = types.ModuleType("jen")
+    sys.modules["jen.plugin_api"] = sink_jen
+    sys.modules["jen"].plugin_api = sink_jen
+    for code in (301, 302, 303, 307, 308):
+        sp = load_plugin()
+        srv_b = _serve(200)
+        srv_a = _serve(code, f"http://127.0.0.1:{srv_b.server_address[1]}/landed")
+        sink = {
+            "id": 5,
+            "name": "HA",
+            "kind": "ha_webhook",
+            "url": f"http://127.0.0.1:{srv_a.server_address[1]}/api/webhook/x",
+            "credential": "enc",
+        }
+        recorded, cleared = [], []
+        sp._record_sink_error = lambda sid, err, recorded=recorded: recorded.append((sid, err))
+        sp._clear_sink_error = lambda sid, cleared=cleared: cleared.append(sid)
+        sp._queue_publish(sink, "aa:bb:cc:dd:ee:01", "Phone", True, "2026-12-06T00:00:00+00:00", None, None)
+        sp._publish_queue.join()
+        check(
+            len(recorded) == 1
+            and recorded[0][0] == 5
+            and f"HTTP {code}" in recorded[0][1]
+            and cleared == []
+            and srv_b.seen == [],
+            f"a webhook sink answered {code}: the publish is recorded as failed, the sink's error is not cleared, the redirect target gets ZERO requests (got {recorded}, B {len(srv_b.seen)})",
+        )
+        srv_a.shutdown()
+        srv_b.shutdown()
+    sp = load_plugin()
+    srv_a = _serve(200)
+    sp._send_to_sink(
+        {"kind": "http", "url": f"http://127.0.0.1:{srv_a.server_address[1]}/x", "credential": "enc"},
+        "aa:bb:cc:dd:ee:01",
+        "Phone",
+        True,
+        "2026-12-06T00:00:00+00:00",
+        None,
+        None,
+    )
+    check(
+        len(srv_a.seen) == 1 and srv_a.seen[0][2].get("Authorization") == f"Bearer {secret_marker}",
+        "_send_to_sink: a direct 200 still publishes with the bearer token",
+    )
+    srv_a.shutdown()
+    check(
+        "urlopen(" not in pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8"),
+        "the plugin source contains no urlopen( call: the one request goes through the no-redirect opener",
+    )
+
+    # ── 1.3.1: one lease read for all tracked clients ────────────────────────────────────────────────────────────
+    def _api_with(bulk=None):
+        api = types.ModuleType("jen.plugin_api")
+        api.normalize_mac = _stub_normalize_mac
+        if bulk is not None:
+            api.leases4_of_macs = bulk
+        sys.modules["jen"] = types.ModuleType("jen")
+        sys.modules["jen.plugin_api"] = api
+        sys.modules["jen"].plugin_api = api
+        return api
+
+    def _macs(n):
+        return [f"aa:bb:cc:{(i >> 16) & 255:02x}:{(i >> 8) & 255:02x}:{i & 255:02x}" for i in range(1, n + 1)]
+
+    for n in (50, 250, 1000):
+        macs = _macs(n)
+        bulk_calls, single_calls = [], []
+
+        def _bulk(asked_macs, bulk_calls=bulk_calls, n=n):
+            bulk_calls.append(list(asked_macs))
+            out = {}
+            for m in asked_macs[:2]:  # the first two have leases; the first has two, newest first
+                key = m.replace(":", "").upper()
+                out[key] = [_lease(key, "10.9.0.1", "newest"), _lease(key, "10.9.0.2", "older")]
+            return out
+
+        _api_with(_bulk)
+        bp = load_plugin()
+        bp._leases4_of_mac = lambda mac, single_calls=single_calls: single_calls.append(mac) or []
+        got = bp._current_ip_hostname_bulk(macs)
+        check(
+            len(bulk_calls) == 1 and bulk_calls[0] == macs and single_calls == [],
+            f"_current_ip_hostname_bulk: {n} tracked MACs make ONE bulk read and ZERO per-address reads (got {len(bulk_calls)} and {len(single_calls)})",
+        )
+        check(
+            got == {macs[0]: ("10.9.0.1", "newest"), macs[1]: ("10.9.0.1", "newest")} and macs[2] not in got,
+            f"_current_ip_hostname_bulk: with {n} MACs the newest lease wins and a MAC with none is absent (got {len(got)} entries)",
+        )
+
+    def _bulk_raises(asked_macs):
+        raise RuntimeError("Kea's database is away")
+
+    _api_with(_bulk_raises)
+    bp = load_plugin()
+    check(
+        bp._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:01"]) == {},
+        "_current_ip_hostname_bulk: a bulk read that raises gives {} without strict",
+    )
+    try:
+        bp._current_ip_hostname_bulk(["aa:bb:cc:dd:ee:01"], strict=True)
+        strict_raised = False
+    except bp._LeaseLookupFailed:
+        strict_raised = True
+    check(strict_raised, "_current_ip_hostname_bulk: a bulk read that raises gives _LeaseLookupFailed with strict")
+
+    # Jen 7.3.0-beta.7 has no leases4_of_macs: the per-address read answers the same
+    _api_with(None)
+    bp = load_plugin()
+    macs3 = ["aa:bb:cc:dd:ee:01", "AA-BB-CC-DD-EE-02", "aabbccddee03"]
+    fallback_rows = [
+        _lease("AABBCCDDEE01", "10.1.0.9", "newest"),
+        _lease("AABBCCDDEE01", "10.1.0.5", "older"),
+        _lease("AABBCCDDEE02", "10.1.0.6", "phone2"),
+    ]
+    bp._leases4_of_mac = lambda mac: _of_mac(fallback_rows, bp._mac_hex(mac))
+    got = bp._current_ip_hostname_bulk(macs3)
+    check(
+        got == {macs3[0]: ("10.1.0.9", "newest"), macs3[1]: ("10.1.0.6", "phone2")},
+        f"_current_ip_hostname_bulk: with no leases4_of_macs in Jen the per-address fallback gives the same answer in each MAC's own spelling (got {got})",
+    )
+    check(
+        bp._mac_hex("aa-bb-cc-dd-ee-0f") == "AABBCCDDEE0F" and bp._mac_hex("aa:bb:cc:dd:ee:0f") == "AABBCCDDEE0F",
+        "_mac_hex: separators stripped, capitals",
+    )
+
+    def _third_raises(mac):
+        if mac.endswith("03"):
+            raise RuntimeError("Kea stopped answering")
+        return _of_mac([_lease("AABBCCDDEE01", "10.1.0.9", "newest")], mac)
+
+    bp._leases4_of_mac = _third_raises
+    check(
+        bp._current_ip_hostname_bulk(macs3) == {},
+        "_current_ip_hostname_bulk: the fallback failing part way gives {}, never a partial dict",
+    )
+    try:
+        bp._current_ip_hostname_bulk(macs3, strict=True)
+        strict_raised = False
+    except bp._LeaseLookupFailed:
+        strict_raised = True
+    check(
+        strict_raised, "_current_ip_hostname_bulk: the fallback failing part way raises _LeaseLookupFailed with strict"
+    )
+
+    # ── 1.3.1: an unreadable lease store marks nobody away ───────────────────────────────────────────────────────
+    hp = load_plugin()
+    hp._leases4_of_mac = _kea_rows([_lease("AABBCCDDEE01", "10.1.0.5")])
+    check(hp._has_active_lease("aa:bb:cc:dd:ee:01") is True, "_has_active_lease: rows -> True")
+    check(hp._has_active_lease("aa:bb:cc:dd:ee:02") is False, "_has_active_lease: no rows -> False")
+    hp._leases4_of_mac = _kea_raises
+    check(
+        hp._has_active_lease("aa:bb:cc:dd:ee:01") is True,
+        "_has_active_lease: a read that raises -> True (the client is not marked away from a store that could not be read)",
+    )
+    changed, published = [], []
+    hp._tracked_macs = lambda: {"aa:bb:cc:dd:ee:01"}
+    hp._recorded_online = lambda mac: True
+    hp._apply_transition = lambda mac, online: changed.append((mac, online))
+    hp._queue_publish = lambda *a, **k: published.append(a)
+    hp._send_to_sink = lambda *a, **k: published.append(a)
+    hp._on_lease_event({"mac": "AA:BB:CC:DD:EE:01", "kind": "lease.expired"})
+    check(
+        changed == [] and published == [],
+        f"_on_lease_event: lease.expired with an unreadable lease store changes no recorded state and publishes nothing (got {changed}, {published})",
+    )
+    hp._leases4_of_mac = _kea_rows([])
+    hp._on_lease_event({"mac": "AA:BB:CC:DD:EE:01", "kind": "lease.expired"})
+    check(
+        changed == [("aa:bb:cc:dd:ee:01", False)],
+        f"_on_lease_event: lease.expired with a readable store and no lease still marks the client away (got {changed})",
     )
 
     if failures:
