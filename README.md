@@ -8,7 +8,7 @@ Publishes tracked devices' online/offline state to [Home Assistant](https://www.
 
 ## Requirements
 
-- [Jen](https://github.com/ltkojak/jen-kea) v7.3.0 or later
+- [Jen](https://github.com/ltkojak/jen-kea) v7.4.0 or later
 
 ## How a device is judged online or offline
 
