@@ -96,6 +96,19 @@ a predicate and the count checked (track, relabel, move, untrack); a new row is 
 whose lost race is judged again on the row that won. The transition event carries the owner
 subnet, so the owner-scoped user sees their own device go online and offline in Timeline.
 
+**IPv6 (v1.4.0), only while IPv6 is on in Jen.** A tracked device is also followed by IPv6, in the two ways it is followed by
+IPv4. Its IPv6 LEASES: kea-dhcp6 names a client by DUID, and a lease is matched to a tracked device only where kea-dhcp6
+recorded the client's hardware address with it (`leases6` gives `mac_hex`, empty otherwise). A DUID is not a MAC and none is
+ever derived from one, so a client kea-dhcp6 knows only by DUID cannot be matched. Its IPv6 NEIGHBOR entries: `ip -6 neigh show`
+on the Jen host, the same unprivileged read as `ip -4 neigh show`. A device that uses privacy addresses holds no lease for
+them, so it is seen by its neighbor entry and not by a lease. A device the first read does not show is asked once, as by
+IPv4: one empty UDP datagram to the discard port of each address the neighbor table or a lease gives for it, which makes the
+kernel ask by neighbor discovery; nothing is sent to an address Jen does not already hold for that device, and never to a
+multicast address or across a prefix. A device present by IPv6 alone is present. What the pass saw it by is stored
+(`pr_state.seen_family`, migration 4: `ipv4`, `ipv6`, `ipv4+ipv6`) and the audit row of a transition says it. An IPv4 lease
+that expires does not publish a device offline while it still holds an IPv6 lease. With IPv6 off none of this runs, no IPv6
+command is executed, `seen_family` is not written and every statement and page is the one of 1.3.1.
+
 **One connect-publish-disconnect cycle per transition.** This plugin
 never holds an MQTT connection open — each transition opens a fresh
 TCP (optionally TLS) connection, sends CONNECT, waits for CONNACK,
@@ -378,6 +391,114 @@ def mac_is_local(ip, subnet_cidr, local_nets):
     return False
 
 
+# ── Pure: IPv6 (v1.4.0) ─────────────────────────────────────────────────────────
+
+
+def parse_neighbor_entries6(text):
+    """Pure: `ip -6 neigh show` output -> [{"address", "dev", "mac", "state", "link_local"}], one per line that carries a hardware
+    address. A line looks like 'fe80::1c2d:3eff:fe4f:5a6b dev eth0 lladdr aa:bb:cc:dd:ee:ff router REACHABLE'; one with no
+    `lladdr` (FAILED, INCOMPLETE) names no device and is left out, and so is a line whose first word is not an IPv6 address.
+    The address is compressed."""
+    out = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or "lladdr" not in parts:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(parts[0].split("%", 1)[0])
+        except ValueError:
+            continue
+        i = parts.index("lladdr")
+        mac = parts[i + 1].lower() if i + 1 < len(parts) else ""
+        if not _MAC_RE.match(mac):
+            continue
+        dev = parts[parts.index("dev") + 1] if "dev" in parts and parts.index("dev") + 1 < len(parts) else ""
+        out.append(
+            {"address": str(addr), "dev": dev, "mac": mac, "state": parts[-1].upper(), "link_local": addr.is_link_local}
+        )
+    return out
+
+
+def parse_interface_networks6(text):
+    """Pure: `ip -6 -o addr show` output -> [IPv6Network] of the prefixes the Jen host has an address in (loopback and link-local
+    left out: every interface has fe80::/64, so it says nothing about which link a device is on)."""
+    nets = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if "inet6" not in parts:
+            continue
+        i = parts.index("inet6")
+        if i + 1 >= len(parts):
+            continue
+        try:
+            net = ipaddress.IPv6Interface(parts[i + 1]).network
+        except ValueError:
+            continue
+        if net.is_loopback or net.is_link_local:
+            continue
+        nets.append(net)
+    return nets
+
+
+def seen_family(by_ipv4, by_ipv6):
+    """Pure: what a pass saw a device by, as stored in `pr_state.seen_family`: 'ipv4', 'ipv6', 'ipv4+ipv6', or None for neither."""
+    if by_ipv4 and by_ipv6:
+        return "ipv4+ipv6"
+    if by_ipv4:
+        return "ipv4"
+    return "ipv6" if by_ipv6 else None
+
+
+FAMILY_WORDS = {"ipv4": "IPv4", "ipv6": "IPv6", "ipv4+ipv6": "IPv4 and IPv6"}
+
+
+def probe_targets6(entries, leases):
+    """Pure: {mac: [address to ask]} for the IPv6 probe. An address is one the neighbor table holds for that hardware address,
+    or one a lease of kea-dhcp6 gives it (an address lease, never a delegated prefix). A link-local address carries the
+    interface it was seen on ('fe80::1%eth0'): it means nothing without it. Nothing else is ever asked: no address is made up,
+    no prefix is walked."""
+    out = {}
+    for e in entries:
+        text = f"{e['address']}%{e['dev']}" if e["link_local"] and e["dev"] else e["address"]
+        if e["link_local"] and not e["dev"]:
+            continue
+        out.setdefault(e["mac"], [])
+        if text not in out[e["mac"]]:
+            out[e["mac"]].append(text)
+    for mac, rows in (leases or {}).items():
+        for row in rows:
+            if (
+                "/" in str(row.get("address") or "")
+                or row.get("lease_type") == "IA_PD"
+                or int(row.get("prefix_len") or 128) != 128
+            ):
+                continue
+            try:
+                text = str(ipaddress.IPv6Address(row["address"]))
+            except ValueError:
+                continue
+            out.setdefault(mac, [])
+            if text not in out[mac]:
+                out[mac].append(text)
+    return out
+
+
+def combine_passes(four, six):
+    """Pure: `(judged, seen)` of one pass from its two halves. Each half is None (it did not run or could not be read: it says
+    nothing about anybody) or `{"local": the devices it can judge, "seen": the ones it saw, "waiting": the ones it could not
+    ask}`. `seen` is {mac: family}. A device seen by either half is seen. A device seen by neither is judged (a miss is
+    counted) only when a half could judge it and NO half has it waiting: one family not having been asked is not an answer.
+    With `six` None the result is the IPv4 pass exactly as 1.3.1 judged it."""
+    judged4 = (four["local"] - four["waiting"]) if four else set()
+    judged6 = (six["local"] - six["waiting"]) if six else set()
+    seen4 = (four["seen"] & judged4) if four else set()
+    seen6 = (six["seen"] & judged6) if six else set()
+    waiting = (four["waiting"] if four else set()) | (six["waiting"] if six else set())
+    seen = {mac: seen_family(mac in seen4, mac in seen6) for mac in seen4 | seen6}
+    judged = [mac for mac in judged4 | judged6 if mac in seen or mac not in waiting]
+    return judged, seen
+
+
 def next_presence_state(state, misses, seen, miss_threshold=_OFFLINE_MISS_THRESHOLD):
     """Pure: (new_state, new_misses, transitioned). Any sighting flips
     to 'online' at once, misses reset to 0. A miss only flips an
@@ -476,6 +597,48 @@ def _can(subnet_id):
     return can_access_subnet(subnet_id)
 
 
+def _ipv6_on():
+    """(1.4.0) Is IPv6 on in Jen? The one question this plugin asks before it does anything IPv6. Jen's own answer fails closed
+    (off) when the setting cannot be read."""
+    from jen.plugin_api import ipv6_enabled
+
+    return bool(ipv6_enabled())
+
+
+def _leases6():
+    from jen.plugin_api import leases6
+
+    return leases6()
+
+
+def _subnet6_map():
+    from jen.plugin_api import subnet6_map
+
+    return subnet6_map()
+
+
+def _can6(subnet6_id):
+    """(1.4.0) May the session user see something in IPv6 subnet `subnet6_id`? Jen's own rule (`can_access_subnet6`)."""
+    if subnet6_id is None:
+        return _can(None)
+    from jen.plugin_api import can_access_subnet6
+
+    return bool(can_access_subnet6(subnet6_id))
+
+
+def _leases6_by_mac(macs):
+    """(1.4.0) {mac: [lease, ...]} for every hardware address of `macs` that kea-dhcp6 holds a current lease for AND recorded the
+    hardware address of. One read of Jen. Raises when the store cannot be read (or IPv6 is off in Jen): "could not ask" is never
+    "holds none". A lease kea-dhcp6 knows only by DUID carries no `mac_hex` and matches nobody."""
+    want = {_mac_hex(mac): mac for mac in macs if mac}
+    out = {}
+    for row in _leases6():
+        mac = want.get(row.get("mac_hex") or "")
+        if mac:
+            out.setdefault(mac, []).append(row)
+    return out
+
+
 def _subnet_map():
     from jen.plugin_api import subnet_map
 
@@ -512,7 +675,31 @@ def _current_subnet_for_mac(mac):
     used to carry private variants that disagreed on the order."""
     from jen.plugin_api import client_subnet_for_mac
 
-    return client_subnet_for_mac(mac)
+    subnet_id = client_subnet_for_mac(mac)
+    if subnet_id is not None:
+        return subnet_id
+    return _paired_subnet_for_mac6(mac)
+
+
+def _paired_subnet_for_mac6(mac):
+    """(1.4.0) For a hardware address Jen's IPv4 side does not know: the IPv4 subnet that the IPv6 subnet of its kea-dhcp6 lease
+    is PAIRED with (the lowest IPv6 subnet id where it holds several), asked only while IPv6 is on in Jen. None with IPv6 off
+    (nothing is read), with no such lease, with no pair, and when kea-dhcp6 could not be asked: "no attributable subnet", which
+    every caller already treats as for accounts that can see every subnet. It never widens access."""
+    try:
+        if not _ipv6_on():
+            return None
+        rows = _leases6_by_mac([mac]).get(mac) or []
+        smap = _subnet6_map()
+        pairs = [
+            (row["subnet_id"], smap[row["subnet_id"]].get("paired_subnet4_id"))
+            for row in rows
+            if row.get("subnet_id") in smap and smap[row["subnet_id"]].get("paired_subnet4_id") is not None
+        ]
+        return min(pairs)[1] if pairs else None
+    except Exception as e:
+        logger.warning(f"Presence: could not ask kea-dhcp6 where {mac} is: {type(e).__name__}")
+        return None
 
 
 def _current_ip_hostname(mac):
@@ -527,6 +714,16 @@ def _current_ip_hostname(mac):
             return row.get("ip"), row.get("hostname")
     except Exception as e:
         logger.warning(f"Presence: lease lookup for {mac} failed: {e}")
+        return None, None
+    # (1.4.0) no IPv4 lease: while IPv6 is on in Jen, the address and name of an IPv6 lease kea-dhcp6 recorded this hardware
+    # address with. With IPv6 off nothing is asked and the answer is the one of 1.3.1.
+    try:
+        if _ipv6_on():
+            for row in _leases6_by_mac([mac]).get(mac) or []:
+                if row.get("lease_type") != "IA_PD":
+                    return str(ipaddress.IPv6Address(row["address"])), row.get("hostname")
+    except Exception as e:
+        logger.warning(f"Presence: IPv6 lease lookup for {mac} failed: {type(e).__name__}")
     return None, None
 
 
@@ -601,6 +798,19 @@ def _candidate_hosts():
             out.append({"mac": mac, "label": row.get("hostname") or "", "subnet_id": sid})
     except Exception as e:
         logger.warning(f"Presence: lease candidates failed: {e}")
+    # (1.4.0) while IPv6 is on in Jen: the hardware addresses kea-dhcp6 recorded with a lease, in the IPv6 subnets the caller may see
+    try:
+        if _ipv6_on():
+            for row in _leases6():
+                hex_mac = row.get("mac_hex") or ""
+                if len(hex_mac) != 12 or not _can6(row.get("subnet_id")):
+                    continue
+                mac = ":".join(hex_mac[i : i + 2] for i in range(0, 12, 2)).lower()
+                if any(c["mac"] == mac for c in out):
+                    continue
+                out.append({"mac": mac, "label": row.get("hostname") or "", "subnet_id": None})
+    except Exception as e:
+        logger.warning(f"Presence: IPv6 lease candidates failed: {type(e).__name__}")
     return out
 
 
@@ -858,21 +1068,34 @@ def _queue_publish(sink, mac, label, online, since_iso, ip, hostname):
         logger.warning(f"Presence: publish queue is full — dropping the update for sink {sink.get('name')!r} / {mac}")
 
 
-def _apply_transition(mac, online):
+def _apply_transition(mac, online, family=None):
     """The one place a transition is recorded and published, whichever
     signal (a lease event or the periodic neighbor pass) triggered
-    it."""
+    it.
+
+    `family` (1.4.0) is what the device was seen by ('ipv4', 'ipv6', 'ipv4+ipv6'), given only while IPv6 is on in Jen and only
+    for a device that was SEEN: it is stored in `pr_state.seen_family` and said in the audit row. With None (IPv6 off, or a
+    device going offline) the statement is the one of 1.3.1 and the column keeps what it held: the last family it was seen by."""
     db = None
     try:
         db = _get_db()
         with db.cursor() as cur:
-            cur.execute(
-                "INSERT INTO pr_state (mac, online, since, last_seen, misses) "
-                "VALUES (%s, %s, UTC_TIMESTAMP(), UTC_TIMESTAMP(), 0) "
-                "ON DUPLICATE KEY UPDATE online=VALUES(online), since=UTC_TIMESTAMP(), "
-                "last_seen=UTC_TIMESTAMP(), misses=0",
-                (mac, 1 if online else 0),
-            )
+            if family and online:
+                cur.execute(
+                    "INSERT INTO pr_state (mac, online, since, last_seen, misses, seen_family) "
+                    "VALUES (%s, 1, UTC_TIMESTAMP(), UTC_TIMESTAMP(), 0, %s) "
+                    "ON DUPLICATE KEY UPDATE online=VALUES(online), since=UTC_TIMESTAMP(), "
+                    "last_seen=UTC_TIMESTAMP(), misses=0, seen_family=VALUES(seen_family)",
+                    (mac, family),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO pr_state (mac, online, since, last_seen, misses) "
+                    "VALUES (%s, %s, UTC_TIMESTAMP(), UTC_TIMESTAMP(), 0) "
+                    "ON DUPLICATE KEY UPDATE online=VALUES(online), since=UTC_TIMESTAMP(), "
+                    "last_seen=UTC_TIMESTAMP(), misses=0",
+                    (mac, 1 if online else 0),
+                )
         db.commit()
     except Exception as e:
         logger.error(f"Presence: could not record transition for {mac}: {e}")
@@ -888,7 +1111,10 @@ def _apply_transition(mac, online):
     # _ensure_publish_worker.
     for sink in _enabled_sinks():
         _queue_publish(sink, mac, label, online, since_iso, ip, hostname)
-    _audit("PRESENCE_TRANSITION", mac, "online" if online else "offline")
+    detail = "online" if online else "offline"
+    if family and online:
+        detail = f"online (seen by {FAMILY_WORDS.get(family, family)})"
+    _audit("PRESENCE_TRANSITION", mac, detail)
     try:
         from jen.plugin_api import emit
 
@@ -936,9 +1162,17 @@ def _has_active_lease(mac):
     active) for this MAC? An unreadable lease store counts as "yes" (1.3.1): the caller then leaves the
     recorded state alone, and the next neighbor pass or lease event decides, rather than marking the client away."""
     try:
-        return bool(_leases4_of_mac(mac))
+        if _leases4_of_mac(mac):
+            return True
     except Exception as e:
         logger.warning(f"Presence: could not check {mac} for another active lease: {e}")
+        return True
+    # (1.4.0) while IPv6 is on in Jen an IPv6 lease kea-dhcp6 recorded this hardware address with is a lease too: the device is
+    # still there. Unreadable counts as "yes", by the same rule. With IPv6 off nothing is asked.
+    try:
+        return bool(_ipv6_on() and _leases6_by_mac([mac]).get(mac))
+    except Exception as e:
+        logger.warning(f"Presence: could not check {mac} for an IPv6 lease: {type(e).__name__}")
         return True
 
 
@@ -963,7 +1197,8 @@ def _on_lease_event(event):
     # transition: publishing it again would re-send, re-audit and re-emit an unchanged state.
     if _recorded_online(mac) is online:
         return
-    _apply_transition(mac, online)
+    # the events are kea-dhcp4's: a device this brings online was seen by IPv4 (said only while IPv6 is on in Jen)
+    _apply_transition(mac, online, "ipv4" if online and _ipv6_on() else None)
 
 
 # ── Periodic neighbor-table pass ────────────────────────────────────────────
@@ -1065,7 +1300,14 @@ def probe_batch(addresses, last_asked, limit):
     do. (1.2.6 sorted the addresses as text and took the first 64, the same 64 on every pass.)"""
 
     def order(ip):
-        return last_asked.get(ip, -1), tuple(int(part) for part in ip.split("."))
+        # (1.4.0) an IPv6 address (with or without '%interface') sorts by its number too, after every IPv4 one; the IPv4 order
+        # is the one of 1.2.8. `int(part)` over the dotted parts raised on an IPv6 address.
+        try:
+            addr = ipaddress.ip_address(str(ip).split("%", 1)[0])
+            number = (addr.version, int(addr), str(ip))
+        except ValueError:
+            number = (9, 0, str(ip))
+        return last_asked.get(ip, -1), number
 
     return sorted(set(addresses), key=order)[:limit]
 
@@ -1142,29 +1384,24 @@ def _confirmed_by_probe(ip_bin, macs):
     return confirmed_macs(result.stdout) & set(macs), {mac for mac, ip in by_mac.items() if ip not in asked}
 
 
-def _neighbor_tick():
-    tracked = _tracked_macs()
-    if not tracked:
-        return
-    ip_bin = _ip_binary()
-    if not ip_bin:
-        logger.warning("Presence: no 'ip' binary found — skipping this neighbor pass")
-        return
+def _ipv4_pass(ip_bin, tracked):
+    """The IPv4 half of a pass, as 1.3.1 ran it: None when it says nothing about anybody (the host's subnets could not be read,
+    no tracked device is on one of them, the neighbor table could not be read), else `{"local", "seen", "waiting"}`."""
     local_nets = _local_networks(ip_bin)
     if not local_nets:
         # Without the host's own subnets a miss cannot be told from "not on my segment": count none.
         logger.warning("Presence: could not determine the host's interface subnets — skipping this neighbor pass")
-        return
+        return None
     # Only a device on a segment this host has an interface on can ever appear in its neighbor table.
     # For every other device the state follows lease events alone.
     tracked = _local_macs(tracked, local_nets)
     if not tracked:
-        return
+        return None
     try:
         result = subprocess.run([ip_bin, "-4", "neigh", "show"], capture_output=True, text=True, timeout=10)
     except Exception as e:
         logger.warning(f"Presence: could not read the neighbor table: {e}")
-        return
+        return None
     seen_by_mac = parse_neighbor_table(result.stdout if result.returncode == 0 else "")
     unseen = [mac for mac in tracked if not seen_by_mac.get(mac)]
     waiting = set()
@@ -1176,7 +1413,156 @@ def _neighbor_tick():
     # its state and its miss count stay as they are until its turn. A miss is counted only for a device that was asked.
     # v1.2.8 (BG2) - the same when the lease lookup failed: every unseen device waits, and only the seen ones are written.
     # v1.2.9 (BH3) - and the same when the probe could not be sent or the neighbor table could not be read after it.
-    tracked = [mac for mac in tracked if mac not in waiting]
+    return {"local": set(tracked), "seen": {mac for mac in tracked if seen_by_mac.get(mac)}, "waiting": set(waiting)}
+
+
+def _read_neighbors6(ip_bin):
+    """`ip -6 neigh show` on the Jen host, parsed, or None when it could not be read. List arguments, no shell, no privilege: the
+    same read as the IPv4 one."""
+    try:
+        result = subprocess.run([ip_bin, "-6", "neigh", "show"], capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        logger.warning(f"Presence: could not read the IPv6 neighbor table: {type(e).__name__}")
+        return None
+    if result.returncode != 0:
+        logger.warning("Presence: the IPv6 neighbor table could not be read")
+        return None
+    return parse_neighbor_entries6(result.stdout)
+
+
+def _local_networks6(ip_bin):
+    """The IPv6 prefixes the Jen host has an address in; [] when they cannot be read (then a lease alone places nobody)."""
+    try:
+        result = subprocess.run([ip_bin, "-6", "-o", "addr", "show"], capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        logger.warning(f"Presence: could not read the host's IPv6 prefixes: {type(e).__name__}")
+        return []
+    return parse_interface_networks6(result.stdout) if result.returncode == 0 else []
+
+
+def _seen_by_ipv6_before(tracked):
+    """The tracked devices recorded online and last seen by IPv6: this host could see them by IPv6, so their absence is a miss."""
+    db = None
+    try:
+        db = _get_db()
+        with db.cursor() as cur:
+            cur.execute("SELECT mac FROM pr_state WHERE online=1 AND seen_family IN ('ipv6', 'ipv4+ipv6')")
+            return {r["mac"] for r in cur.fetchall()} & set(tracked)
+    except Exception as e:
+        logger.warning(f"Presence: could not read which devices were seen by IPv6: {type(e).__name__}")
+        return set()
+    finally:
+        if db:
+            db.close()
+
+
+def _send_probes6(addresses):
+    """`_send_probes` for IPv6: one empty UDP datagram to the discard port of each address ('fe80::1%eth0' names its interface),
+    which makes the kernel ask the device by neighbor discovery. Returns the addresses whose datagram was sent. Unicast only."""
+    try:
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    except OSError as e:
+        logger.warning(f"Presence: could not open an IPv6 socket to probe with: {type(e).__name__}")
+        return set()
+    sent = set()
+    try:
+        sock.setblocking(False)
+        for text in addresses:
+            try:
+                info = socket.getaddrinfo(
+                    text, _PROBE_PORT, socket.AF_INET6, socket.SOCK_DGRAM, 0, socket.AI_NUMERICHOST
+                )
+                if ipaddress.IPv6Address(info[0][4][0].split("%", 1)[0]).is_multicast:
+                    continue
+                sock.sendto(b"", info[0][4])
+                sent.add(text)
+            except (OSError, ValueError):
+                continue
+    finally:
+        sock.close()
+    return sent
+
+
+def _ipv6_pass(ip_bin, tracked):
+    """(1.4.0) The IPv6 half of a pass, run only while IPv6 is on in Jen: None when it says nothing about anybody (IPv6 is off,
+    or the IPv6 neighbor table could not be read), else `{"local", "seen", "waiting"}` like the IPv4 half.
+
+    `local` is the devices this host can judge by IPv6: one with an entry in the IPv6 neighbor table (whatever its state), one
+    whose kea-dhcp6 lease is in a prefix the host has an address in, and one recorded online and last seen by IPv6. `seen` is
+    the ones with an entry the kernel is sure of (REACHABLE, DELAY, PROBE) and the ones that answered when asked. The ones not
+    seen are asked once at the addresses the table and their leases give (`probe_targets6`, at most `_PROBE_MAX` a pass, the
+    ones asked longest ago first), and after `_PROBE_WAIT_S` only a REACHABLE entry counts. `waiting` is the ones that could
+    not be asked: past the batch, the datagram not sent, the table unreadable after the probe, or the lease read failed and the
+    table holds no address for them. A device with no address at all to ask is a miss, as by IPv4."""
+    try:
+        if not _ipv6_on():
+            return None
+    except Exception as e:
+        logger.warning(f"Presence: could not ask whether IPv6 is on: {type(e).__name__}")
+        return None
+    entries = _read_neighbors6(ip_bin)
+    if entries is None:
+        return None
+    tracked = set(tracked)
+    entries = [e for e in entries if e["mac"] in tracked]
+    seen = {e["mac"] for e in entries if e["state"] in _SEEN_STATES}
+    leases, leases_read = {}, True
+    try:
+        leases = _leases6_by_mac(tracked)
+    except Exception as e:
+        logger.warning(f"Presence: kea-dhcp6's leases could not be read on this pass: {type(e).__name__}")
+        leases_read = False
+    nets = _local_networks6(ip_bin) if leases else []
+    on_prefix = set()
+    for mac, rows in leases.items():
+        for row in rows:
+            try:
+                addr = ipaddress.IPv6Address(row["address"])
+            except ValueError:
+                continue
+            if row.get("lease_type") != "IA_PD" and any(addr in net for net in nets):
+                on_prefix.add(mac)
+    local = {e["mac"] for e in entries} | on_prefix | _seen_by_ipv6_before(tracked)
+    unseen = local - seen
+    waiting = set()
+    if unseen:
+        targets = probe_targets6([e for e in entries if e["mac"] in unseen], {m: leases.get(m, []) for m in unseen})
+        if not leases_read:
+            waiting |= {mac for mac in unseen if not targets.get(mac)}
+        _probe_rotation["pass"] += 1
+        asked_at = _probe_rotation["asked"]
+        batch = probe_batch([a for mac in unseen for a in targets.get(mac, [])], asked_at, _PROBE_MAX)
+        sent = _send_probes6(batch) if batch else set()
+        for text in batch:
+            asked_at[text] = _probe_rotation["pass"]
+        if batch and not sent:
+            logger.warning(
+                "Presence: the IPv6 probe could not be sent - no device is counted as missed by IPv6 on this pass"
+            )
+            waiting |= unseen
+        elif batch:
+            time.sleep(_PROBE_WAIT_S)
+            after = _read_neighbors6(ip_bin)
+            if after is None:
+                waiting |= unseen
+            else:
+                seen |= {e["mac"] for e in after if e["state"] == "REACHABLE" and e["mac"] in unseen}
+                waiting |= {mac for mac in unseen if targets.get(mac) and not (set(targets[mac]) & sent)}
+    return {"local": local, "seen": seen, "waiting": waiting - seen}
+
+
+def _neighbor_tick():
+    tracked = _tracked_macs()
+    if not tracked:
+        return
+    ip_bin = _ip_binary()
+    if not ip_bin:
+        logger.warning("Presence: no 'ip' binary found — skipping this neighbor pass")
+        return
+    four = _ipv4_pass(ip_bin, tracked)
+    # (1.4.0) the IPv6 half: None while IPv6 is off in Jen, and then the pass is the IPv4 one of 1.3.1, statement for statement
+    six = _ipv6_pass(ip_bin, tracked)
+    tracked, seen_by = combine_passes(four, six)
     if not tracked:
         return
 
@@ -1205,7 +1591,7 @@ def _neighbor_tick():
         row = states.get(mac)
         state = "online" if (row and row["online"]) else "offline"
         misses = row["misses"] if row else 0
-        seen = seen_by_mac.get(mac, False)
+        seen = mac in seen_by
         new_state, new_misses, transitioned = next_presence_state(state, misses, seen)
         if transitioned:
             transitions.append((mac, new_state == "online"))
@@ -1219,8 +1605,14 @@ def _neighbor_tick():
             for mac, new_misses in updates:
                 cur.execute("UPDATE pr_state SET misses=%s WHERE mac=%s", (new_misses, mac))
             for mac in tracked:
-                if seen_by_mac.get(mac) and not any(t[0] == mac for t in transitions):
-                    cur.execute("UPDATE pr_state SET last_seen=UTC_TIMESTAMP() WHERE mac=%s", (mac,))
+                if mac in seen_by and not any(t[0] == mac for t in transitions):
+                    if six is None:
+                        cur.execute("UPDATE pr_state SET last_seen=UTC_TIMESTAMP() WHERE mac=%s", (mac,))
+                    else:
+                        cur.execute(
+                            "UPDATE pr_state SET last_seen=UTC_TIMESTAMP(), seen_family=%s WHERE mac=%s",
+                            (seen_by[mac], mac),
+                        )
         db.commit()
     except Exception as e:
         logger.error(f"Presence: could not save neighbor-pass misses: {e}")
@@ -1229,7 +1621,7 @@ def _neighbor_tick():
             db.close()
 
     for mac, online in transitions:
-        _apply_transition(mac, online)
+        _apply_transition(mac, online, seen_by.get(mac) if six is not None else None)
 
 
 # ── Investigation provider (v1.1.0, Jen 5.68.0) ──────────────────────────────
@@ -1368,7 +1760,7 @@ def _tracked_rows():
         db = _get_db()
         with db.cursor() as cur:
             cur.execute(
-                "SELECT t.mac, t.label, t.subnet_id, s.online, s.since, s.last_seen "
+                "SELECT t.mac, t.label, t.subnet_id, s.online, s.since, s.last_seen, s.seen_family "
                 "FROM pr_tracked t LEFT JOIN pr_state s ON s.mac = t.mac ORDER BY t.label, t.mac"
             )
             return cur.fetchall()
@@ -1394,6 +1786,42 @@ def _mark_lease_based(rows):
     for r in rows:
         r["lease_based"] = r["mac"] not in local
     return rows
+
+
+IPV6_UNREAD = "kea-dhcp6's leases could not be read, so no IPv6 address is shown; the details are in Jen's log."
+
+
+def _ipv6_view(rows):
+    """(1.4.0) What the page shows of IPv6, or None while IPv6 is off in Jen (nothing is asked and the page is the page of
+    1.3.1). Each row gets `ip6` (the addresses of its IPv6 leases in the IPv6 subnets the caller may see, compressed: an address
+    in a subnet they may not see is left out, as a row of that subnet would be) and `seen_words` (what an online device was
+    last seen by). A device last seen by IPv6 is not "lease-based". Returns `{"unread": the sentence when kea-dhcp6's leases
+    could not be read, else ""}`."""
+    if not _ipv6_on():
+        return None
+    unread = ""
+    try:
+        leases = _leases6_by_mac([r["mac"] for r in rows])
+    except Exception as e:
+        logger.warning(f"Presence: kea-dhcp6's leases could not be read for the page: {type(e).__name__}")
+        leases, unread = {}, IPV6_UNREAD
+    for r in rows:
+        shown = []
+        for lease in leases.get(r["mac"], []):
+            if lease.get("lease_type") == "IA_PD" or not _can6(lease.get("subnet_id")):
+                continue
+            try:
+                text = str(ipaddress.IPv6Address(lease["address"]))
+            except ValueError:
+                continue
+            if text not in shown:
+                shown.append(text)
+        r["ip6"] = shown
+        family = r.get("seen_family") or ""
+        r["seen_words"] = FAMILY_WORDS.get(family, "") if r.get("online") else ""
+        if "ipv6" in family and r.get("lease_based"):
+            r["lease_based"] = False
+    return {"unread": unread}
 
 
 def _sink_rows():
@@ -1451,6 +1879,7 @@ def index():
         r["subnet_name"] = subnet_map.get(sid, {}).get("name", "") if sid else ""
         r["now_in"] = _where_now(r["mac"], sid, subnet_map)
     rows = _mark_lease_based(rows)
+    v6 = _ipv6_view(rows)
     move_choices = (
         [
             {"id": sid, "name": info.get("name") or info.get("cidr") or str(sid)}
@@ -1468,6 +1897,7 @@ def index():
         candidates=_candidate_hosts() if is_admin_or_above() else [],
         is_admin=is_admin_or_above(),
         is_superadmin=is_superadmin(),
+        v6=v6,
     )
 
 

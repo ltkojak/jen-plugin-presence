@@ -41,7 +41,9 @@
 </div>
 
 {% if ipv6_enabled %}
-<div class="alert alert-info">{{ icon("info") }} Presence tracks IPv4-identified devices only.</div>
+<div class="alert alert-info" data-pr-note="ipv6">{{ icon("info") }} Presence follows a tracked device by IPv4 and by IPv6, and a device present by IPv6 alone is online. By IPv6 it is seen in two ways: by an IPv6 lease, where kea-dhcp6 recorded the device's hardware address with it, and by its entry in the neighbor table of the Jen host. A device that uses privacy addresses holds no lease for them, so it is seen by its neighbor entry and not by a lease. A DUID is not a MAC: a client kea-dhcp6 knows only by DUID cannot be matched to a tracked device.</div>
+{% if v6 is defined and v6 is not none and v6.unread %}<div class="alert alert-warning" data-pr-note="ipv6-unread">{{ icon("triangle-alert") }} {{ v6.unread }}</div>
+{% endif %}
 {% endif %}
 
 {% if not rows %}
@@ -81,13 +83,13 @@
             {{ r.label or r.mac }}
             {% if r.label %}<span class="small muted mono">({{ r.mac }})</span>{% endif %}
             {% if r.subnet_name %}<span class="small muted">{{ r.subnet_name }}</span>{% endif %}
-            {% if r.now_in %}<span class="small muted">now in {{ r.now_in }}</span>{% endif %}
+            {% if r.now_in %}<span class="small muted">now in {{ r.now_in }}</span>{% endif %}{% if r.ip6 %} <span class="small muted mono" data-pr-ip6>{{ r.ip6 | join(", ") }}</span>{% endif %}
         </td>
         <td data-m="badge">
             {% if r.online %}<span class="ok">{{ icon("circle-check") }} Online</span>
             {% elif r.online is none %}<span class="muted">{{ icon("circle") }} Unknown</span>
             {% else %}<span class="bad">{{ icon("circle-x") }} Offline</span>{% endif %}
-            {% if r.lease_based %}<span class="small muted" title="This device is not on a segment the Jen host is attached to, so its state follows DHCP lease events only.">lease-based</span>{% endif %}
+            {% if r.lease_based %}<span class="small muted" title="This device is not on a segment the Jen host is attached to, so its state follows DHCP lease events only.">lease-based</span>{% endif %}{% if r.seen_words %} <span class="small muted" data-pr-seen>seen by {{ r.seen_words }}</span>{% endif %}
         </td>
         <td class="small muted" data-m="hide">{{ r.since | utcfmt if r.since else '—' }}</td>
         <td data-m="trailing">

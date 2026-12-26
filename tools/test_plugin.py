@@ -15,6 +15,7 @@ Run: `python3 tools/test_plugin.py` (exit 1 on the first failing check).
 
 import functools
 import importlib.util
+import ipaddress
 import math
 import os
 import pathlib
@@ -143,6 +144,11 @@ def _stub_jen_plugin_api():
     plugin_api.leases4_of_subnet = lambda subnet_id: []
     plugin_api.leases4_of_mac = lambda mac: []
     plugin_api.reservations4 = list
+    # 1.4.0 - the IPv6 names the plugin imports lazily; IPv6 is off unless a check turns it on
+    plugin_api.ipv6_enabled = lambda: False
+    plugin_api.leases6 = list
+    plugin_api.subnet6_map = dict
+    plugin_api.can_access_subnet6 = lambda subnet6_id: True
     _install_gate_api(plugin_api)
     jen_pkg.plugin_api = plugin_api
     sys.modules["jen"] = jen_pkg
@@ -156,6 +162,10 @@ def load_plugin():
     spec = importlib.util.spec_from_file_location("presence_plugin", os.path.join(ROOT, "plugin.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # 1.4.0 - every copy starts with IPv6 off in Jen (many checks install a plugin API of their own, without the IPv6 names):
+    # a check of the IPv6 half puts the real function back (`mod._ipv6_on = mod._ipv6_on_real`) or says `lambda: True`
+    mod._ipv6_on_real = mod._ipv6_on
+    mod._ipv6_on = lambda: False
     return mod
 
 
@@ -829,7 +839,7 @@ def main():
 
     # ── 1.0.1: a renewal is not a transition ─────────────────────────────────
     applied = []
-    p._apply_transition = lambda mac, online: applied.append((mac, online))
+    p._apply_transition = lambda mac, online, family=None: applied.append((mac, online))
     p._tracked_macs = lambda: {"aa:bb:cc:dd:ee:01"}
     p._has_active_lease = lambda mac: False
     for recorded, kind, expect in (
@@ -876,7 +886,7 @@ def main():
     lease_p._recorded_online = lambda mac: None
     lease_p._has_active_lease = lambda mac: False
     moved_applied = []
-    lease_p._apply_transition = lambda mac, online: moved_applied.append((mac, online))
+    lease_p._apply_transition = lambda mac, online, family=None: moved_applied.append((mac, online))
     for kind in ("lease.new", "lease.ip_changed", "lease.expired"):
         lease_p._on_lease_event({"mac": "aa:bb:cc:dd:ee:01", "kind": kind})
     check(
@@ -1090,7 +1100,7 @@ def main():
     p.subprocess = types.SimpleNamespace(run=lambda *a, **k: _Result(), TimeoutExpired=Exception)
     fdb = FakeDB([[{"mac": "aa:bb:cc:dd:ee:01", "online": 1, "misses": 2}]])
     p._get_db = lambda: fdb
-    p._apply_transition = lambda mac, online: transitions.append((mac, online))
+    p._apply_transition = lambda mac, online, family=None: transitions.append((mac, online))
     p._neighbor_tick()
     check(
         transitions == [("aa:bb:cc:dd:ee:01", False)],
@@ -1148,7 +1158,7 @@ def main():
         m.subprocess = types.SimpleNamespace(run=lambda *a, **k: _Neigh(), TimeoutExpired=Exception)
         db = FakeDB([[{"mac": "aa:bb:cc:dd:ee:01", "online": 1, "misses": misses}]])
         m._get_db = lambda: db
-        m._apply_transition = lambda mac, online: moved.append((mac, online))
+        m._apply_transition = lambda mac, online, family=None: moved.append((mac, online))
         m._neighbor_tick()
         return moved, db.statements, probed, len(tables) - len(answers)
 
@@ -1832,7 +1842,7 @@ def main():
     many._send_probes = lambda addresses: (asked_log.append(list(addresses)), set(addresses))[1]
     many._PROBE_WAIT_S = 0
     many.subprocess = types.SimpleNamespace(run=lambda *a, **k: _NeighMany(), TimeoutExpired=Exception)
-    many._apply_transition = lambda mac, online: moved_many.append((mac, online))
+    many._apply_transition = lambda mac, online, family=None: moved_many.append((mac, online))
     touched = []
     for _pass in range(6):
         asked_now = set()
@@ -1969,7 +1979,7 @@ def main():
             )
             return set(addresses)
 
-        def _offline(mac, online):
+        def _offline(mac, online, family=None):
             moved.append((mac, online))
             store.state[mac].update(online=1 if online else 0, misses=0)
 
@@ -2177,7 +2187,7 @@ def main():
             now["asked"] = set(addresses)
             return set() if failure(now["pass"]) == "send" else set(addresses)
 
-        def _transition(mac, online):
+        def _transition(mac, online, family=None):
             moved.append((mac, online))
             store.state[mac].update(online=1 if online else 0, misses=0)
 
@@ -2289,7 +2299,7 @@ def main():
             now["reads"] += 1
             return types.SimpleNamespace(returncode=0, stdout=_table(set() if now["reads"] == 1 else left[-1]))
 
-        def _transition(mac, online):
+        def _transition(mac, online, family=None):
             moved.append((mac, online))
             store.state[mac].update(online=1 if online else 0, misses=0)
 
@@ -2726,7 +2736,7 @@ def main():
     changed, published = [], []
     hp._tracked_macs = lambda: {"aa:bb:cc:dd:ee:01"}
     hp._recorded_online = lambda mac: True
-    hp._apply_transition = lambda mac, online: changed.append((mac, online))
+    hp._apply_transition = lambda mac, online, family=None: changed.append((mac, online))
     hp._queue_publish = lambda *a, **k: published.append(a)
     hp._send_to_sink = lambda *a, **k: published.append(a)
     hp._on_lease_event({"mac": "AA:BB:CC:DD:EE:01", "kind": "lease.expired"})
@@ -2739,6 +2749,468 @@ def main():
     check(
         changed == [("aa:bb:cc:dd:ee:01", False)],
         f"_on_lease_event: lease.expired with a readable store and no lease still marks the client away (got {changed})",
+    )
+
+    # ── 1.4.0: a tracked device is also followed by IPv6, only while IPv6 is on in Jen ───────────────────────────────────
+    v = load_plugin()
+    _stub_jen_plugin_api()
+    api6 = sys.modules["jen.plugin_api"]
+    neigh6 = (
+        "fe80::1c2d:3eff:fe4f:5a6b dev eth0 lladdr AA:BB:CC:DD:EE:01 router REACHABLE\n"
+        "2001:0db8:0001:0000:0000:0000:0000:0010 dev eth0 lladdr aa:bb:cc:dd:ee:01 STALE\n"
+        "2001:db8:1::20 dev eth0 FAILED\n"
+        "2001:db8:1::21 dev eth0 INCOMPLETE\n"
+        "10.1.0.5 dev eth0 lladdr aa:bb:cc:dd:ee:09 REACHABLE\n"
+        "2001:db8:1::30 dev eth1 lladdr not-a-mac STALE\n"
+        "2001:db8:1::40 lladdr aa:bb:cc:dd:ee:04 delay\n"
+        "\n"
+        "garbage\n"
+    )
+    entries6 = v.parse_neighbor_entries6(neigh6)
+    check(
+        entries6
+        == [
+            {
+                "address": "fe80::1c2d:3eff:fe4f:5a6b",
+                "dev": "eth0",
+                "mac": "aa:bb:cc:dd:ee:01",
+                "state": "REACHABLE",
+                "link_local": True,
+            },
+            {
+                "address": "2001:db8:1::10",
+                "dev": "eth0",
+                "mac": "aa:bb:cc:dd:ee:01",
+                "state": "STALE",
+                "link_local": False,
+            },
+            {"address": "2001:db8:1::40", "dev": "", "mac": "aa:bb:cc:dd:ee:04", "state": "DELAY", "link_local": False},
+        ],
+        f"parse_neighbor_entries6: one entry for each line with a hardware address, the address compressed; FAILED, INCOMPLETE, an IPv4 line and a bad address are left out (got {entries6})",
+    )
+    check(
+        v.parse_neighbor_entries6("") == [] and v.parse_neighbor_entries6(None) == [],
+        "parse_neighbor_entries6: an empty table is no entry",
+    )
+    nets6 = v.parse_interface_networks6(
+        "1: lo    inet6 ::1/128 scope host \\       valid_lft forever preferred_lft forever\n"
+        "2: eth0    inet6 2001:db8:1::2/64 scope global \\       valid_lft forever preferred_lft forever\n"
+        "2: eth0    inet6 fe80::1/64 scope link \\       valid_lft forever preferred_lft forever\n"
+        "3: eth1    inet6 not-an-address/64 scope global\n"
+        "3: eth1    inet 10.1.0.2/24 brd 10.1.0.255 scope global eth1\n"
+        "4: eth2    inet6\n"
+    )
+    check(
+        [str(n) for n in nets6] == ["2001:db8:1::/64"],
+        f"parse_interface_networks6: the host's prefixes, loopback and link-local left out (got {nets6})",
+    )
+    check(
+        [v.seen_family(a, b) for a, b in ((True, True), (True, False), (False, True), (False, False))]
+        == ["ipv4+ipv6", "ipv4", "ipv6", None]
+        and v.FAMILY_WORDS == {"ipv4": "IPv4", "ipv6": "IPv6", "ipv4+ipv6": "IPv4 and IPv6"},
+        "seen_family: the three stored words, and None for a device seen by neither",
+    )
+    targets6 = v.probe_targets6(
+        entries6
+        + [{"address": "fe80::9", "dev": "", "mac": "aa:bb:cc:dd:ee:05", "state": "STALE", "link_local": True}],
+        {
+            "aa:bb:cc:dd:ee:01": [
+                {"address": "2001:0db8:0001::0010", "lease_type": "IA_NA", "prefix_len": 128},
+                {"address": "2001:db8:1::11", "lease_type": "IA_NA", "prefix_len": 128},
+                {"address": "2001:db8:ff00::", "lease_type": "IA_PD", "prefix_len": 56},
+                {"address": "2001:db8:ee00::/56", "lease_type": "IA_NA"},
+                {"address": "2001:db8:dd00::", "lease_type": "IA_NA", "prefix_len": 64},
+                {"address": "not an address", "lease_type": "IA_NA", "prefix_len": 128},
+            ],
+            "aa:bb:cc:dd:ee:06": [{"address": "2001:db8:1::66", "lease_type": "IA_NA"}],
+        },
+    )
+    check(
+        targets6
+        == {
+            "aa:bb:cc:dd:ee:01": ["fe80::1c2d:3eff:fe4f:5a6b%eth0", "2001:db8:1::10", "2001:db8:1::11"],
+            "aa:bb:cc:dd:ee:04": ["2001:db8:1::40"],
+            "aa:bb:cc:dd:ee:06": ["2001:db8:1::66"],
+        },
+        f"probe_targets6: only an address the neighbor table or an address lease holds for the device, each once; a link-local one carries its interface, a delegated prefix is never asked (got {targets6})",
+    )
+    check(
+        not any("/" in a or a.lower().startswith("ff") for rows in targets6.values() for a in rows),
+        "probe_targets6: no prefix and no multicast address is ever a target",
+    )
+
+    def _half(local=(), seen=(), waiting=()):
+        return {"local": set(local), "seen": set(seen), "waiting": set(waiting)}
+
+    def _combined(four, six):
+        judged, seen = v.combine_passes(four, six)
+        return sorted(judged), seen
+
+    A, B, C, D = "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03", "aa:bb:cc:dd:ee:04"
+    check(
+        _combined(_half([A, B, C], [A], [C]), None) == ([A, B], {A: "ipv4"}),
+        "combine_passes: with no IPv6 half the result is the IPv4 pass as 1.3.1 judged it (a waiting device is not judged)",
+    )
+    check(_combined(None, None) == ([], {}), "combine_passes: two halves that say nothing judge nobody")
+    check(
+        _combined(_half([A, B], [A]), _half([A, B, C], [A, B, C]))
+        == ([A, B, C], {A: "ipv4+ipv6", B: "ipv6", C: "ipv6"}),
+        "combine_passes: a device seen by either half is seen, and one present by IPv6 alone is present",
+    )
+    check(
+        _combined(_half([A], []), _half([A], [], [A])) == ([], {}),
+        "combine_passes: a device one half could not ask is not counted as missed: one family not asked is not an answer",
+    )
+    check(
+        _combined(_half([A], [], [A]), _half([A], [A])) == ([A], {A: "ipv6"}),
+        "combine_passes: a device the IPv4 half could not ask and the IPv6 half saw is seen",
+    )
+    check(
+        _combined(_half([A, B], []), _half([B, D], [])) == ([A, B, D], {}),
+        "combine_passes: a device seen by neither is judged (a miss) where a half could judge it and none has it waiting",
+    )
+    check(
+        _combined(None, _half([A], [A, B])) == ([A], {A: "ipv6"}),
+        "combine_passes: a device a half saw but cannot judge is not taken from it",
+    )
+    order = v.probe_batch(["2001:db8::2", "10.0.0.9", "fe80::1%eth0", "2001:db8::1", "10.0.0.10"], {}, 10)
+    check(
+        order == ["10.0.0.9", "10.0.0.10", "2001:db8::1", "2001:db8::2", "fe80::1%eth0"],
+        f"probe_batch: IPv6 addresses (one with its interface) sort after IPv4 by number, and none raises (got {order})",
+    )
+
+    # the impure half against the stubbed plugin API: nothing of kea-dhcp6 is asked while IPv6 is off
+    def _lease6(mac_hex, address, subnet_id=10, lease_type="IA_NA", hostname=""):
+        return {
+            "mac_hex": mac_hex,
+            "address": address,
+            "subnet_id": subnet_id,
+            "lease_type": lease_type,
+            "prefix_len": 128 if lease_type == "IA_NA" else 56,
+            "hostname": hostname,
+            "duid": "000100012345678aaabbccddee01",
+        }
+
+    SUBNETS6 = {
+        10: {"name": "lan6", "cidr": "2001:db8:1::/64", "paired_subnet4_id": 1},
+        20: {"name": "far6", "cidr": "2001:db8:2::/64", "paired_subnet4_id": None},
+        30: {"name": "guest6", "cidr": "2001:db8:3::/64", "paired_subnet4_id": 2},
+    }
+    LEASES6 = [
+        _lease6("AABBCCDDEE01", "2001:0db8:0003::0010", subnet_id=30, hostname="phone"),
+        _lease6("AABBCCDDEE01", "2001:db8:1::10", subnet_id=10, hostname="phone"),
+        _lease6("AABBCCDDEE01", "2001:db8:ff00::", subnet_id=10, lease_type="IA_PD"),
+        _lease6("", "2001:db8:1::99", subnet_id=10, hostname="duid-only"),
+        _lease6("AABBCCDDEE02", "2001:db8:2::20", subnet_id=20),
+        _lease6("AABBCCDDEE07", "2001:db8:1::70", subnet_id=10, hostname="untracked"),
+    ]
+    asked6 = []
+    world = {"on": False, "rows": LEASES6, "error": None, "can6": lambda sid: True, "four": {}}
+
+    def _read_leases6():
+        asked6.append("leases6")
+        if world["error"] is not None:
+            raise world["error"]
+        return world["rows"]
+
+    api6.ipv6_enabled = lambda: world["on"]
+    api6.leases6 = _read_leases6
+    api6.subnet6_map = lambda: SUBNETS6
+    api6.can_access_subnet6 = lambda sid: world["can6"](sid)
+    api6.client_subnet_for_mac = lambda mac: world["four"].get(mac)
+    v._ipv6_on = v._ipv6_on_real
+    v._can = lambda sid: True
+    check(v._ipv6_on() is False, "_ipv6_on: Jen's own answer, off")
+    check(
+        v._paired_subnet_for_mac6(A) is None
+        and v._current_subnet_for_mac(A) is None
+        and v._ipv6_view([{"mac": A, "online": 1}]) is None
+        and v._ipv6_pass("/sbin/ip", {A}) is None
+        and asked6 == [],
+        f"with IPv6 off in Jen: no pair, no IPv6 view, no IPv6 pass, and kea-dhcp6 is asked nothing (got {asked6})",
+    )
+    v._leases4_of_mac = lambda mac: []
+    check(
+        v._has_active_lease(A) is False and asked6 == [],
+        "_has_active_lease: with IPv6 off no IPv4 lease is no lease, and kea-dhcp6 is not asked",
+    )
+    world["on"] = True
+    by_mac6 = v._leases6_by_mac([A, B, C])
+    check(
+        sorted(by_mac6) == [A, B]
+        and [r["address"] for r in by_mac6[A]] == ["2001:0db8:0003::0010", "2001:db8:1::10", "2001:db8:ff00::"],
+        f"_leases6_by_mac: a lease is matched by the hardware address kea-dhcp6 recorded with it; a lease known only by DUID matches nobody (got {sorted(by_mac6)})",
+    )
+    check(
+        v._paired_subnet_for_mac6(A) == 1
+        and v._paired_subnet_for_mac6(B) is None
+        and v._paired_subnet_for_mac6(C) is None,
+        "_paired_subnet_for_mac6: the pair of the lowest IPv6 subnet id a lease is in; an unpaired subnet and no lease are no subnet",
+    )
+    world["four"] = {A: 5}
+    asked6.clear()
+    check(
+        v._current_subnet_for_mac(A) == 5 and asked6 == [],
+        "_current_subnet_for_mac: where Jen's own precedence answers, kea-dhcp6 is not asked",
+    )
+    world["four"] = {}
+    check(
+        v._current_subnet_for_mac(A) == 1,
+        "_current_subnet_for_mac: a device only kea-dhcp6 knows is on the paired IPv4 subnet",
+    )
+    check(
+        v._has_active_lease(A) is True and v._has_active_lease(C) is False,
+        "_has_active_lease: an IPv6 lease kea-dhcp6 recorded the hardware address with is a lease: an IPv4 lease that ends does not make the device offline",
+    )
+    world["error"] = RuntimeError("kea-dhcp6 away marker-q285")
+    check(
+        v._has_active_lease(C) is True and v._paired_subnet_for_mac6(A) is None,
+        "_has_active_lease: kea-dhcp6 unreadable counts as a lease (nobody is marked away), and gives no subnet",
+    )
+    rows_view = [{"mac": A, "online": 1, "seen_family": "ipv6", "lease_based": True}]
+    check(
+        v._ipv6_view(rows_view) == {"unread": v.IPV6_UNREAD}
+        and rows_view[0]["ip6"] == []
+        and "marker-q285" not in v.IPV6_UNREAD,
+        "_ipv6_view: leases that could not be read are a sentence on the page, never the exception's text",
+    )
+    world["error"] = None
+    world["can6"] = lambda sid: sid == 10
+    rows_view = [
+        {"mac": A, "online": 1, "seen_family": "ipv4+ipv6", "lease_based": True},
+        {"mac": B, "online": 0, "seen_family": "ipv6", "lease_based": False},
+        {"mac": C, "online": 1, "seen_family": None, "lease_based": True},
+    ]
+    check(
+        v._ipv6_view(rows_view) == {"unread": ""}
+        and [r["ip6"] for r in rows_view] == [["2001:db8:1::10"], [], []]
+        and [r["seen_words"] for r in rows_view] == ["IPv4 and IPv6", "", ""]
+        and [r["lease_based"] for r in rows_view] == [False, False, True],
+        f"_ipv6_view: only the addresses in IPv6 subnets the caller may see, compressed, never a delegated prefix; an online device says what it was seen by; one seen by IPv6 is not lease-based (got {rows_view})",
+    )
+    world["can6"] = lambda sid: True
+
+    # the lease event and the stored family
+    applied6 = []
+    v._tracked_macs = lambda: {A}
+    v._recorded_online = lambda mac: False
+    v._apply_transition = lambda mac, online, family=None: applied6.append((mac, online, family))
+    v._on_lease_event({"mac": A.upper(), "kind": "lease.new"})
+    world["on"] = False
+    v._on_lease_event({"mac": A.upper(), "kind": "lease.new"})
+    check(
+        applied6 == [(A, True, "ipv4"), (A, True, None)],
+        f"_on_lease_event: a lease event of kea-dhcp4 brings a device online as seen by IPv4 while IPv6 is on, and with no family while it is off (got {applied6})",
+    )
+    world["on"] = True
+    t = load_plugin()
+    audits6 = []
+    t._tracked_label_and_subnet = lambda mac: ("phone", 1)
+    t._current_ip_hostname = lambda mac: (None, None)
+    t._enabled_sinks = list
+    t._audit = lambda action, target, detail: audits6.append(detail)
+    api6.emit = lambda *a, **k: None
+    statements6 = []
+    for online, family in ((True, "ipv4+ipv6"), (True, "ipv6"), (True, None), (False, "ipv6"), (False, None)):
+        tdb = FakeDB()
+        t._get_db = lambda tdb=tdb: tdb
+        t._apply_transition(A, online, family)
+        statements6.append((tdb.statements[0][1], tdb.statements[0][2]))
+    old_sql = statements6[2][0]
+    check(
+        "seen_family" in statements6[0][0]
+        and statements6[0][1] == (A, "ipv4+ipv6")
+        and statements6[1][1] == (A, "ipv6")
+        and "seen_family" not in old_sql
+        and statements6[2] == (old_sql, (A, 1))
+        and statements6[3] == (old_sql, (A, 0))
+        and statements6[4] == (old_sql, (A, 0)),
+        "_apply_transition: the family is stored only for a device that was seen; with none, and for a device going offline, the statement is the one of 1.3.1",
+    )
+    check(
+        audits6 == ["online (seen by IPv4 and IPv6)", "online (seen by IPv6)", "online", "offline", "offline"],
+        f"_apply_transition: the audit row of a transition says what the device was seen by (got {audits6})",
+    )
+
+    # the IPv6 half of a pass: a device with a neighbor entry the kernel is sure of is seen; the rest are asked once, unicast,
+    # at the addresses the table and their leases hold; only a REACHABLE entry counts afterward
+    def ipv6_pass(
+        tracked, first, after, leases=None, lease_error=None, sendable=True, seen_before=(), nets=("2001:db8:1::/64",)
+    ):
+        m = load_plugin()
+        m._ipv6_on = lambda: True
+        reads = [first, after]
+        m._read_neighbors6 = lambda ip_bin: (lambda t: None if t is None else m.parse_neighbor_entries6(t))(
+            reads.pop(0)
+        )
+
+        def _leases(macs):
+            if lease_error is not None:
+                raise lease_error
+            return {mac: rows for mac, rows in (leases or {}).items() if mac in macs}
+
+        m._leases6_by_mac = _leases
+        m._local_networks6 = lambda ip_bin: [ipaddress.IPv6Network(n) for n in nets]
+        m._seen_by_ipv6_before = lambda macs: set(seen_before) & set(macs)
+        sent6 = []
+        m._send_probes6 = lambda addresses: sent6.append(list(addresses)) or (set(addresses) if sendable else set())
+        m._PROBE_WAIT_S = 0
+        return m._ipv6_pass("/sbin/ip", set(tracked)), sent6, len(reads)
+
+    got, sent6, unread_tables = ipv6_pass(
+        {A, B, C},
+        "2001:db8:1::10 dev eth0 lladdr aa:bb:cc:dd:ee:01 REACHABLE\nfe80::2 dev eth0 lladdr aa:bb:cc:dd:ee:02 STALE\n",
+        "",
+    )
+    check(
+        got == {"local": {A, B}, "seen": {A}, "waiting": set()} and sent6 == [["fe80::2%eth0"]] and unread_tables == 0,
+        f"_ipv6_pass: a device with a REACHABLE entry is seen without a probe; a STALE one is asked once at its own address and, unanswered, is a miss; a device this host has no IPv6 sight of is not judged (got {got}, {sent6})",
+    )
+    got, sent6, _n = ipv6_pass(
+        {B},
+        "fe80::2 dev eth0 lladdr aa:bb:cc:dd:ee:02 STALE\n",
+        "fe80::2 dev eth0 lladdr aa:bb:cc:dd:ee:02 REACHABLE\n",
+    )
+    check(
+        got == {"local": {B}, "seen": {B}, "waiting": set()},
+        f"_ipv6_pass: a device that answers the probe is seen (got {got})",
+    )
+    got, sent6, _n = ipv6_pass(
+        {B, C},
+        "",
+        "",
+        leases={B: [_lease6("AABBCCDDEE02", "2001:db8:1::20")], C: [_lease6("AABBCCDDEE03", "2001:db8:9::30")]},
+    )
+    check(
+        got == {"local": {B}, "seen": set(), "waiting": set()} and sent6 == [["2001:db8:1::20"]],
+        f"_ipv6_pass: a lease in a prefix the host has an address in places the device and is the address asked; a lease elsewhere places nobody and is not asked (got {got}, {sent6})",
+    )
+    got, sent6, _n = ipv6_pass({B}, "fe80::2 dev eth0 lladdr aa:bb:cc:dd:ee:02 STALE\n", "", sendable=False)
+    check(
+        got == {"local": {B}, "seen": set(), "waiting": {B}},
+        f"_ipv6_pass: a probe that could not be sent counts nobody as missed (got {got})",
+    )
+    got, sent6, _n = ipv6_pass({B}, "fe80::2 dev eth0 lladdr aa:bb:cc:dd:ee:02 STALE\n", None)
+    check(
+        got == {"local": {B}, "seen": set(), "waiting": {B}},
+        f"_ipv6_pass: the table unreadable after the probe counts nobody as missed (got {got})",
+    )
+    got, sent6, _n = ipv6_pass({B}, "", "", lease_error=RuntimeError("kea-dhcp6 away"), seen_before={B})
+    check(
+        got == {"local": {B}, "seen": set(), "waiting": {B}} and sent6 == [],
+        f"_ipv6_pass: a device last seen by IPv6 whose leases could not be read and that has no neighbor entry could not be asked: it waits, it is not missed (got {got}, {sent6})",
+    )
+    got, sent6, _n = ipv6_pass({B}, "", "", seen_before={B})
+    check(
+        got == {"local": {B}, "seen": set(), "waiting": set()} and sent6 == [],
+        f"_ipv6_pass: a device last seen by IPv6 with no address left to ask is a miss, as by IPv4 (got {got})",
+    )
+    got, sent6, unread_tables = ipv6_pass({B}, None, "")
+    check(
+        got is None and sent6 == [] and unread_tables == 1,
+        "_ipv6_pass: an IPv6 neighbor table that could not be read says nothing about anybody",
+    )
+    check(
+        all(
+            not a.lower().startswith("ff") and "/" not in a
+            for batch in ([["fe80::2%eth0"]], [["2001:db8:1::20"]])
+            for a in batch[0]
+        )
+        and "ff02" not in pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8").lower(),
+        "plugin source: no multicast address is written anywhere in the plugin",
+    )
+
+    # the reads of the host: fixed argument lists, no shell
+    ran6 = []
+
+    def _run6(command, **kwargs):
+        ran6.append((list(command), kwargs.get("shell")))
+        return types.SimpleNamespace(
+            returncode=0, stdout=neigh6 if "neigh" in command else "2: eth0    inet6 2001:db8:1::2/64 scope global\n"
+        )
+
+    h = load_plugin()
+    h.subprocess = types.SimpleNamespace(run=_run6, TimeoutExpired=Exception)
+    check(
+        len(h._read_neighbors6("/sbin/ip")) == 3
+        and [str(n) for n in h._local_networks6("/sbin/ip")] == ["2001:db8:1::/64"]
+        and ran6 == [(["/sbin/ip", "-6", "neigh", "show"], None), (["/sbin/ip", "-6", "-o", "addr", "show"], None)],
+        f"_read_neighbors6, _local_networks6: `ip -6 neigh show` and `ip -6 -o addr show`, list arguments, no shell (got {ran6})",
+    )
+    h.subprocess = types.SimpleNamespace(
+        run=lambda *a, **k: types.SimpleNamespace(returncode=1, stdout=""), TimeoutExpired=Exception
+    )
+    check(
+        h._read_neighbors6("/sbin/ip") is None and h._local_networks6("/sbin/ip") == [],
+        "_read_neighbors6: a command that failed is None (could not be read), never an empty table",
+    )
+
+    # the template and the manifest
+    from jinja2 import DictLoader, Environment
+
+    _tpl6 = pathlib.Path(ROOT, "templates", "presence", "index.html").read_text(encoding="utf-8")
+
+    def _render6(**ctx):
+        env = Environment(
+            loader=DictLoader(
+                {
+                    "base.html": "{% block content %}{% endblock %}",
+                    "_investigate.html": "{% macro investigate_link(a, b) %}{% endmacro %}",
+                    "presence.html": _tpl6,
+                }
+            ),
+            autoescape=True,
+        )
+        env.globals.update(icon=lambda *a, **k: "", csrf_token=lambda: "t", csp_nonce="n")
+        env.filters["utcfmt"] = str
+        env.globals["url_for"] = lambda endpoint, **k: "/x/" + endpoint
+        base = {"rows": [], "sinks": [], "candidates": [], "move_choices": [], "is_admin": True, "is_superadmin": True}
+        base.update(ctx)
+        return env.get_template("presence.html").render(**base)
+
+    row6 = {
+        "mac": A,
+        "label": "phone",
+        "subnet_id": 1,
+        "subnet_name": "lan",
+        "now_in": "",
+        "online": 1,
+        "since": None,
+        "last_seen": None,
+        "lease_based": False,
+        "ip6": ["2001:db8:1::10", "2001:db8:3::10"],
+        "seen_words": "IPv4 and IPv6",
+    }
+    on_page = _render6(rows=[row6], ipv6_enabled=True, v6={"unread": ""})
+    unread_page6 = _render6(rows=[row6], ipv6_enabled=True, v6={"unread": "kea-dhcp6 <b>away</b>."})
+    off_page = _render6(rows=[dict(row6, ip6=[], seen_words="")])
+    check(
+        'data-pr-note="ipv6"' in on_page
+        and "ipv6-unread" not in on_page
+        and "2001:db8:1::10, 2001:db8:3::10" in on_page
+        and "seen by IPv4 and IPv6" in on_page,
+        "index.html: with IPv6 on the page says how a device is followed by IPv6, and a row shows its IPv6 lease addresses and what it was seen by",
+    )
+    check(
+        unread_page6.count('data-pr-note="ipv6-unread"') == 1 and "kea-dhcp6 &lt;b&gt;away&lt;/b&gt;." in unread_page6,
+        "index.html: leases that could not be read are one sentence, escaped",
+    )
+    check(
+        "data-pr-note" not in off_page
+        and "data-pr-ip6" not in off_page
+        and "data-pr-seen" not in off_page
+        and "IPv6" not in off_page,
+        "index.html: with IPv6 off in Jen the page says nothing of IPv6",
+    )
+    import json as _json6
+
+    manifest6 = _json6.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
+    check(
+        manifest6["version"] == "1.4.0"
+        and manifest6["requires_jen"] == "7.4.0"
+        and [m["version"] for m in manifest6["db_migrations"]] == [1, 2, 3, 4]
+        and manifest6["db_migrations"][-1]["sql"] == "ALTER TABLE pr_state ADD COLUMN seen_family VARCHAR(12) NULL",
+        "manifest: 1.4.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds one plain ALTER as migration 4",
     )
 
     if failures:

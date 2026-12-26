@@ -1,5 +1,31 @@
 # Presence Plugin — Changelog
 
+## [1.4.0] - 2026-12-25
+
+Presence follows a tracked device by IPv6 as well as by IPv4. It needs Jen 7.4.0 (`requires_jen`), where a plugin can read kea-dhcp6's leases; `plugin_api` (3) is unchanged. One migration (4) adds a column, `pr_state.seen_family`. With IPv6 off in Jen nothing changes: the page is byte for byte the page of 1.3.1, no IPv6 command is run and kea-dhcp6 is never asked.
+
+### Added: a device present by IPv6 alone is online
+
+A phone that prefers IPv6 can sit on the network for hours with no IPv4 traffic the Jen host would notice. With IPv6 on in Jen, the five-minute pass now also reads the IPv6 neighbor table of the Jen host (`ip -6 neigh show`, as the same unprivileged user that reads the IPv4 one) and the leases kea-dhcp6 recorded a hardware address with. A tracked device whose hardware address has a live IPv6 neighbor entry is present. One the table does not show, or shows as stale, is asked first, as by IPv4: Jen sends one small UDP datagram to an address it already holds for that device (a neighbor entry, or its kea-dhcp6 lease when that lies in a prefix the Jen host is on) and counts it as there when the device answers the host's neighbor solicitation. Nothing is sent to a multicast address and no prefix is walked.
+
+The two families are judged together. Seen by either is present. A miss is counted only when every family that could judge the device asked and heard nothing, so a device is not marked offline on the word of one family while the datagram of the other was not sent. A device with a current IPv6 lease is not published offline because its IPv4 lease ended.
+
+### Added: what a device was last seen by
+
+The tracked list shows "seen by IPv4", "seen by IPv6" or "seen by IPv4 and IPv6" beside a device, and its current IPv6 lease addresses where the account may see their subnet. The audit row of a transition to online carries the same words. Migration 4 adds `pr_state.seen_family` for it; a row written before 1.4.0, or with IPv6 off, holds NULL and is shown as it always was.
+
+### What the page says, and why
+
+A device that uses privacy addresses holds no lease for them, so it is seen by its neighbor entry and not by a lease. A DUID is not a MAC: a client kea-dhcp6 knows only by DUID cannot be matched to a tracked device, and Presence never reads a hardware address out of a DUID. Both sentences are on the page while IPv6 is on.
+
+### Changed: tracking a device only kea-dhcp6 knows
+
+The Track Device picker also offers the hardware addresses of kea-dhcp6's leases, scoped by their IPv6 subnet. A device Jen knows only from an IPv6 lease is tracked under the IPv4 subnet its IPv6 subnet is paired with; with no pair it is for accounts that see every subnet.
+
+### Fixed: the order of the passes' questions raised on an IPv6 address
+
+`probe_batch` ordered addresses by their four dotted numbers, which raised on anything else. It orders by the address's own number, IPv4 first, and the order of IPv4 addresses is the one it was.
+
 ## [1.3.1] - 2026-12-06
 
 Three fixes from an outside review of 1.3.0. `requires_jen` (7.3.0) and `plugin_api` (3) are unchanged. No migration.
