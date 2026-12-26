@@ -3206,12 +3206,70 @@ def main():
 
     manifest6 = _json6.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
     check(
-        manifest6["version"] == "1.4.0"
+        manifest6["version"] == "1.4.1"
         and manifest6["requires_jen"] == "7.4.0"
-        and [m["version"] for m in manifest6["db_migrations"]] == [1, 2, 3, 4]
-        and manifest6["db_migrations"][-1]["sql"] == "ALTER TABLE pr_state ADD COLUMN seen_family VARCHAR(12) NULL",
-        "manifest: 1.4.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds one plain ALTER as migration 4",
+        and [m["version"] for m in manifest6["db_migrations"]] == [1, 2, 3, 4, 5]
+        and manifest6["db_migrations"][3]["sql"] == "ALTER TABLE pr_state ADD COLUMN seen_family VARCHAR(12) NULL"
+        and manifest6["db_migrations"][-1]["sql"].startswith("CREATE TABLE IF NOT EXISTS pr_held "),
+        "manifest: 1.4.1 needs Jen 7.4.0, keeps the ALTER of migration 4 and adds pr_held, guarded, as migration 5",
     )
+
+    # ── 1.4.1 (Q286 KE): an expiry held back for an IPv6 lease is looked at again ───────────────────────────────────
+    def _held_world(held, four=(), six=(), online=True, leases_error=False, ipv6=True):
+        k = load_plugin()
+        k._ipv6_on = lambda: ipv6
+        state = {"held": set(held), "applied": []}
+        k._held_macs = lambda: set(state["held"])
+        k._drop_held = lambda macs: state["held"].difference_update(macs)
+
+        def _four(macs):
+            if leases_error:
+                raise RuntimeError("away")
+            return {k._mac_hex(m): [{"ip": "10.0.0.1"}] for m in macs if m in four}
+
+        k._leases4_of_macs = _four
+        k._leases6_by_mac = lambda macs: {m: [{"address": "2001:db8::1"}] for m in macs if m in six}
+        k._recorded_online = lambda mac: online
+        k._apply_transition = lambda mac, on, family=None: state["applied"].append((mac, on))
+        return k, state
+
+    for kwargs, tracked, seen, applied, left, what in (
+        ({"six": [A]}, {A}, set(), [], {A}, "while kea-dhcp6 holds a lease the device waits"),
+        ({}, {A}, set(), [(A, False)], set(), "both leases gone: offline, and the hold ends"),
+        ({"four": [A]}, {A}, set(), [], set(), "an IPv4 lease that is back ends the hold"),
+        ({}, {A}, {A}, [], set(), "a device seen in a neighbor table ends the hold"),
+        ({}, set(), set(), [], set(), "a device that is no longer tracked ends the hold"),
+        ({"leases_error": True}, {A}, set(), [], {A}, "leases that cannot be read keep the hold"),
+        ({"online": False}, {A}, set(), [], set(), "a device already recorded offline is not published again"),
+    ):
+        k, state = _held_world([A], **kwargs)
+        k._held_pass(tracked, seen)
+        check(
+            state["applied"] == applied and state["held"] == left,
+            f"_held_pass (KE): {what} (applied {state['applied']}, held {state['held']})",
+        )
+    k, state = _held_world([A], ipv6=False)
+    k._tracked_macs = lambda: {A}
+    k._neighbor_pass = lambda tracked: set()
+    k._neighbor_tick()
+    check(
+        state["applied"] == [] and state["held"] == {A},
+        "_neighbor_tick (KE): with IPv6 off nothing held is read or changed",
+    )
+
+    for ipv6, four, expect in ((True, [], [A]), (False, [], []), (True, [{"ip": "10.0.0.2"}], [])):
+        k = load_plugin()
+        k._ipv6_on = lambda ipv6=ipv6: ipv6
+        k._tracked_macs = lambda: {A}
+        k._has_active_lease = lambda mac: True
+        k._leases4_of_mac = lambda mac, four=four: four
+        remembered = []
+        k._hold_expiry = remembered.append
+        k._on_lease_event({"mac": A, "kind": "lease.expired"})
+        check(
+            remembered == expect,
+            f"_on_lease_event (KE): an expiry is remembered only when IPv6 alone holds it back (IPv6 {ipv6}, IPv4 leases {len(four)}): {remembered}",
+        )
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")

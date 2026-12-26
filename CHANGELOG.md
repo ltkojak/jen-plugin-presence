@@ -1,5 +1,15 @@
 # Presence Plugin — Changelog
 
+## [1.4.1] - 2026-12-26
+
+A patch release. It adds one table, `pr_held` (migration 5); `requires_jen` (7.4.0) and `plugin_api` (3) are unchanged.
+
+### Fixed: a device could stay "home" for good
+
+With IPv6 on, a device whose IPv4 lease ended while kea-dhcp6 still held a lease for it was rightly not published offline. Nothing looked again: Jen sends lease events for IPv4 alone, so no event came when the IPv6 lease ended, and a device this host cannot see as a neighbor (on another VLAN, the usual case) stayed online in Home Assistant or MQTT until the next IPv4 lease of the device ended. Presence now remembers that expiry, in the database so that a restart keeps it, and looks again on every five-minute pass. An IPv4 lease that is back ends it, and so does the device being seen in a neighbor table. While the IPv6 lease runs, or the leases cannot be read, it waits. When neither family holds a lease the device is published offline.
+
+With IPv6 off in Jen nothing changes: the new table is not read and not written. A device that was already stuck online before this release is put right by its next lease event.
+
 ## [1.4.0] - 2026-12-25
 
 Presence follows a tracked device by IPv6 as well as by IPv4. It needs Jen 7.4.0 (`requires_jen`), where a plugin can read kea-dhcp6's leases; `plugin_api` (3) is unchanged. One migration (4) adds a column, `pr_state.seen_family`. With IPv6 off in Jen nothing changes: the page is byte for byte the page of 1.3.1, no IPv6 command is run and kea-dhcp6 is never asked.

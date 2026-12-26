@@ -106,8 +106,11 @@ IPv4: one empty UDP datagram to the discard port of each address the neighbor ta
 kernel ask by neighbor discovery; nothing is sent to an address Jen does not already hold for that device, and never to a
 multicast address or across a prefix. A device present by IPv6 alone is present. What the pass saw it by is stored
 (`pr_state.seen_family`, migration 4: `ipv4`, `ipv6`, `ipv4+ipv6`) and the audit row of a transition says it. An IPv4 lease
-that expires does not publish a device offline while it still holds an IPv6 lease. With IPv6 off none of this runs, no IPv6
-command is executed, `seen_family` is not written and every statement and page is the one of 1.3.1.
+that expires does not publish a device offline while it still holds an IPv6 lease. That event is the only one there is (Jen emits
+none for an IPv6 lease), so (1.4.1) it is remembered in `pr_held` (migration 5; stored, so a restart does not lose it) and looked at
+again on every pass: an IPv4 lease that is back, or a device the neighbor tables show, ends the hold; while kea-dhcp6 holds a lease
+or its leases cannot be read it waits; when neither family holds one the device goes offline. With IPv6 off none of this runs, no
+IPv6 command is executed, `seen_family` and `pr_held` are not touched and every statement and page is the one of 1.3.1.
 
 **One connect-publish-disconnect cycle per transition.** This plugin
 never holds an MQTT connection open — each transition opens a fresh
@@ -1099,7 +1102,7 @@ def _apply_transition(mac, online, family=None):
         db.commit()
     except Exception as e:
         logger.error(f"Presence: could not record transition for {mac}: {e}")
-        return
+        return False
     finally:
         if db:
             db.close()
@@ -1176,6 +1179,88 @@ def _has_active_lease(mac):
         return True
 
 
+# ── An expiry that was held back (1.4.1) ──────────────────────────────────────
+
+
+def _held_by_ipv6(mac):
+    """Was a `lease.expired` of `mac` held back by IPv6 alone? Only while IPv6 is on in Jen, and only when the IPv4 leases
+    were read and there is none (an unreadable IPv4 store is 1.3.1's own rule: nothing is changed, nothing is remembered)."""
+    try:
+        return bool(_ipv6_on()) and not _leases4_of_mac(mac)
+    except Exception as e:
+        logger.warning(f"Presence: could not tell why the expiry of {mac} was held back: {type(e).__name__}")
+        return False
+
+
+def _held_write(sql, macs):
+    db = None
+    try:
+        db = _get_db()
+        with db.cursor() as cur:
+            for mac in macs:
+                cur.execute(sql, (mac,))
+        db.commit()
+    except Exception as e:
+        logger.error(f"Presence: could not save a held-back lease expiry: {type(e).__name__}")
+    finally:
+        if db:
+            db.close()
+
+
+def _hold_expiry(mac):
+    _held_write(
+        "INSERT INTO pr_held (mac, held_at) VALUES (%s, UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE held_at=VALUES(held_at)",
+        [mac],
+    )
+
+
+def _drop_held(macs):
+    if macs:
+        _held_write("DELETE FROM pr_held WHERE mac=%s", sorted(macs))
+
+
+def _held_macs():
+    db = None
+    try:
+        db = _get_db()
+        with db.cursor() as cur:
+            cur.execute("SELECT mac FROM pr_held")
+            return {r["mac"] for r in cur.fetchall()}
+    except Exception as e:
+        logger.warning(f"Presence: could not read the held-back lease expiries: {type(e).__name__}")
+        return set()
+    finally:
+        if db:
+            db.close()
+
+
+def _held_pass(tracked, seen):
+    """Look again at every held-back expiry. `tracked` is every tracked MAC, `seen` the ones this pass saw by a neighbor
+    table. A hold ends when the device is no longer tracked, was seen, has an IPv4 lease again, or holds no lease in either
+    family (then it goes offline). A lease store that cannot be read keeps the hold: "could not ask" is never "holds none"."""
+    held = _held_macs()
+    if not held:
+        return
+    done = {mac for mac in held if mac not in tracked or mac in seen}
+    waiting = sorted(held - done)
+    if waiting:
+        try:
+            four = _leases4_of_macs(waiting)
+            six = _leases6_by_mac(waiting)
+        except Exception as e:
+            logger.warning(f"Presence: leases could not be read for a held-back expiry: {type(e).__name__}")
+            _drop_held(done)
+            return
+        for mac in waiting:
+            if (
+                four.get(_mac_hex(mac))
+                or not six.get(mac)
+                and (_recorded_online(mac) is False or _apply_transition(mac, False) is not False)
+            ):
+                done.add(mac)
+    _drop_held(done)
+
+
 def _on_lease_event(event):
     # v1.2.0 - a lease event updates STATE only. `pr_tracked.subnet_id` is the OWNER subnet, written when the device is
     # tracked and changed only by an explicit, scoped move (`move_subnet`); the old `_refresh_subnet` re-filed it under the
@@ -1189,10 +1274,14 @@ def _on_lease_event(event):
         # One lease ending is not the client leaving: a device that moved subnet, or holds a second lease,
         # is still there. Offline only when no active lease remains.
         if _has_active_lease(mac):
+            if _held_by_ipv6(mac):
+                _hold_expiry(mac)
             return
         online = False
     else:  # lease.new, or lease.ip_changed (the client is present, at a new address)
         online = True
+        if _ipv6_on():
+            _drop_held([mac])  # the IPv4 lease is back
     # A lease.new for a device already recorded online (a renewal is reported the same way) is not a
     # transition: publishing it again would re-send, re-audit and re-emit an unchanged state.
     if _recorded_online(mac) is online:
@@ -1555,16 +1644,23 @@ def _neighbor_tick():
     tracked = _tracked_macs()
     if not tracked:
         return
+    seen = _neighbor_pass(tracked)
+    if _ipv6_on():  # 1.4.1: with IPv6 off nothing is asked and nothing is read
+        _held_pass(tracked, seen)
+
+
+def _neighbor_pass(tracked):
+    """The pass over the neighbor tables. Returns the tracked MACs it saw."""
     ip_bin = _ip_binary()
     if not ip_bin:
         logger.warning("Presence: no 'ip' binary found — skipping this neighbor pass")
-        return
+        return set()
     four = _ipv4_pass(ip_bin, tracked)
     # (1.4.0) the IPv6 half: None while IPv6 is off in Jen, and then the pass is the IPv4 one of 1.3.1, statement for statement
     six = _ipv6_pass(ip_bin, tracked)
     tracked, seen_by = combine_passes(four, six)
     if not tracked:
-        return
+        return set()
 
     db = None
     try:
@@ -1580,7 +1676,7 @@ def _neighbor_tick():
             states = {r["mac"]: r for r in cur.fetchall()}
     except Exception as e:
         logger.error(f"Presence: could not read state for the neighbor pass: {e}")
-        return
+        return set(seen_by)
     finally:
         if db:
             db.close()
@@ -1622,6 +1718,7 @@ def _neighbor_tick():
 
     for mac, online in transitions:
         _apply_transition(mac, online, seen_by.get(mac) if six is not None else None)
+    return set(seen_by)
 
 
 # ── Investigation provider (v1.1.0, Jen 5.68.0) ──────────────────────────────
@@ -2107,6 +2204,8 @@ def untrack(mac):
             flash(CHANGED_UNDERFOOT, "error")
             return redirect(url_for("presence.index"))
         cur.execute("DELETE FROM pr_state WHERE mac=%s", (mac,))
+        if _ipv6_on():
+            cur.execute("DELETE FROM pr_held WHERE mac=%s", (mac,))
         db.commit()
         flash("No longer tracked.", "success")
         _audit("PRESENCE_UNTRACK", mac, "untracked")
