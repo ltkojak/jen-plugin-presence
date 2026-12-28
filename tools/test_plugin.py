@@ -1106,7 +1106,7 @@ def main():
         transitions == [("aa:bb:cc:dd:ee:01", False)],
         f"_neighbor_tick: the device on the host's own segment goes offline after its third miss, the one behind a router is never judged (got {transitions})",
     )
-    state_reads = [s for s in fdb.statements if s[0] == "SELECT"]
+    state_reads = [s for s in fdb.statements if s[0] == "SELECT" and "pr_held" not in s[1]]
     check(
         len(state_reads) == 1 and state_reads[0][2] == ("aa:bb:cc:dd:ee:01",),
         "_neighbor_tick: only the local device's state is read at all",
@@ -1117,7 +1117,7 @@ def main():
     p._get_db = lambda: fdb
     p._neighbor_tick()
     check(
-        transitions == [] and fdb.statements == [],
+        transitions == [] and [s for s in fdb.statements if "pr_held" not in s[1]] == [],
         "_neighbor_tick: when the host's own subnets cannot be read, the pass counts nothing",
     )
     # ── 1.2.6 (PR-1): a device the first read does not show is asked before it is a miss ─
@@ -1160,7 +1160,8 @@ def main():
         m._get_db = lambda: db
         m._apply_transition = lambda mac, online, family=None: moved.append((mac, online))
         m._neighbor_tick()
-        return moved, db.statements, probed, len(tables) - len(answers)
+        # 1.4.2: every pass also reads `pr_held` (a hold made while IPv6 was on); it is not a statement about the device's state
+        return moved, [st for st in db.statements if "pr_held" not in st[1]], probed, len(tables) - len(answers)
 
     lease = {"aa:bb:cc:dd:ee:01": ("10.1.0.50", "phone")}
     moved, statements, probed, reads = neighbor_pass([stale, reachable], lease)
