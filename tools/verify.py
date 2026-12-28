@@ -74,8 +74,9 @@ def expected_zip_members():
 
 def build_zip_bytes(members):
     """Deterministic build — fixed timestamps, sorted members — so the same
-    tree always produces the same bytes, whether this is the `--build`
-    that writes plugin.zip or the rebuild check_zip() compares against."""
+    tree produces the same bytes on one kind of system (see `build_zip`),
+    whether this is the `--build` that writes plugin.zip or the rebuild
+    check_zip() compares against."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for rel in members:
