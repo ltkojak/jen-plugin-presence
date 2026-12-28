@@ -231,7 +231,9 @@ def build_zip():
     """`--build`: (re)write plugin.zip deterministically from the working
     tree — fixed member timestamps, sorted members — so the same tree
     produces the same bytes (and the same sha256 for registry.json) on
-    any machine. Always run the checks afterwards."""
+    any machine of one kind of system: a zip built on Windows differs from
+    one built on Linux in the byte of each member that says which system
+    made it, so its sha256 differs. Always run the checks afterwards."""
     members = expected_zip_members()
     data = build_zip_bytes(members)
     with open(os.path.join(ROOT, "plugin.zip"), "wb") as f:

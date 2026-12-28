@@ -109,8 +109,9 @@ multicast address or across a prefix. A device present by IPv6 alone is present.
 that expires does not publish a device offline while it still holds an IPv6 lease. That event is the only one there is (Jen emits
 none for an IPv6 lease), so (1.4.1) it is remembered in `pr_held` (migration 5; stored, so a restart does not lose it) and looked at
 again on every pass: an IPv4 lease that is back, or a device the neighbor tables show, ends the hold; while kea-dhcp6 holds a lease
-or its leases cannot be read it waits; when neither family holds one the device goes offline. With IPv6 off none of this runs, no
-IPv6 command is executed, `seen_family` and `pr_held` are not touched and every statement and page is the one of 1.3.1.
+or its leases cannot be read it waits; when neither family holds one the device goes offline. With IPv6 off no IPv6 command
+is executed, `seen_family` is not touched, and no hold is made; one that was made while IPv6 was on is judged once on IPv4
+alone and removed (1.4.2), so that switching IPv6 off leaves nobody online for good. Every page is the one of 1.3.1.
 
 **One connect-publish-disconnect cycle per transition.** This plugin
 never holds an MQTT connection open — each transition opens a fresh
@@ -1234,10 +1235,12 @@ def _held_macs():
             db.close()
 
 
-def _held_pass(tracked, seen):
+def _held_pass(tracked, seen, ipv6=True):
     """Look again at every held-back expiry. `tracked` is every tracked MAC, `seen` the ones this pass saw by a neighbor
     table. A hold ends when the device is no longer tracked, was seen, has an IPv4 lease again, or holds no lease in either
-    family (then it goes offline). A lease store that cannot be read keeps the hold: "could not ask" is never "holds none"."""
+    family (then it goes offline). A lease store that cannot be read keeps the hold: "could not ask" is never "holds none".
+    `ipv6` False (1.4.2: IPv6 was switched off in Jen) asks kea-dhcp6 nothing: the IPv4 lease alone decides, so the first pass
+    that can read IPv4 empties the table."""
     held = _held_macs()
     if not held:
         return
@@ -1246,7 +1249,7 @@ def _held_pass(tracked, seen):
     if waiting:
         try:
             four = _leases4_of_macs(waiting)
-            six = _leases6_by_mac(waiting)
+            six = _leases6_by_mac(waiting) if ipv6 else {}
         except Exception as e:
             logger.warning(f"Presence: leases could not be read for a held-back expiry: {type(e).__name__}")
             _drop_held(done)
@@ -1645,8 +1648,8 @@ def _neighbor_tick():
     if not tracked:
         return
     seen = _neighbor_pass(tracked)
-    if _ipv6_on():  # 1.4.1: with IPv6 off nothing is asked and nothing is read
-        _held_pass(tracked, seen)
+    # 1.4.2: a hold outlives the switch. With IPv6 off nothing of IPv6 is asked, and what was held is judged on IPv4 alone.
+    _held_pass(tracked, seen, ipv6=bool(_ipv6_on()))
 
 
 def _neighbor_pass(tracked):

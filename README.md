@@ -4,7 +4,7 @@ Publishes tracked devices' online/offline state to [Home Assistant](https://www.
 
 > **Opt-in.** Only devices you explicitly track publish anything: nothing is published for a MAC you have not chosen.
 >
-> **IPv6 (1.4.0, Jen 7.4.0).** With IPv6 on in Jen, Presence follows a tracked device by IPv6 as well as by IPv4: the IPv6 neighbor table of the Jen host (`ip -6 neigh show`) and the leases kea-dhcp6 recorded a hardware address with. A device present by IPv6 alone is online, and the page and the audit log say which family it was last seen by. A device that uses privacy addresses holds no lease for them, so it is seen by its neighbor entry and not by a lease. A DUID is not a MAC: a client kea-dhcp6 knows only by DUID cannot be matched to a tracked device. With IPv6 off in Jen the plugin is what 1.3.1 was.
+> **IPv6 (1.4.0, Jen 7.4.0).** With IPv6 on in Jen, Presence follows a tracked device by IPv6 as well as by IPv4: the IPv6 neighbor table of the Jen host (`ip -6 neigh show`) and the leases kea-dhcp6 recorded a hardware address with. A device present by IPv6 alone is online, and the page and the audit log say which family it was last seen by. A device that uses privacy addresses holds no lease for them, so it is seen by its neighbor entry and not by a lease. A DUID is not a MAC: a client kea-dhcp6 knows only by DUID cannot be matched to a tracked device. With IPv6 off in Jen the plugin is what 1.3.1 was, except that a hold left from the time it was on is judged once on IPv4 and removed (1.4.2).
 
 ## Requirements
 

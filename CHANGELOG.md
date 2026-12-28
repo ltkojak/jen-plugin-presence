@@ -1,5 +1,13 @@
 # Presence Plugin — Changelog
 
+## [1.4.2] - 2026-12-28
+
+A patch release. There is no migration, `plugin_api` stays 3 and `requires_jen` is 7.4.0.
+
+### Fixed: switching IPv6 off could leave a held device "home" for good
+
+1.4.1 remembers an IPv4 lease that ended while kea-dhcp6 still held a lease for the device, and looks again on every pass. That look ran only while IPv6 was on in Jen, so switching IPv6 off while a device was held left it online until its next IPv4 lease event, which for a device that has left may never come. With IPv6 off the pass now judges each held device once on IPv4 alone: an IPv4 lease, or a sighting in the neighbor table, keeps it online; otherwise it is published offline; either way the hold is removed. If the IPv4 leases cannot be read the hold waits for a pass that can. With IPv6 on nothing changes, and no IPv6 command is run while it is off. (The 1.4.1 entry's "With IPv6 off in Jen nothing changes: the new table is not read and not written" no longer holds: the table is read on each pass, and emptied.)
+
 ## [1.4.1] - 2026-12-26
 
 A patch release. It adds one table, `pr_held` (migration 5); `requires_jen` (7.4.0) and `plugin_api` (3) are unchanged.

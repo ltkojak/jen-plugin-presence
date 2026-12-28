@@ -3206,12 +3206,12 @@ def main():
 
     manifest6 = _json6.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
     check(
-        manifest6["version"] == "1.4.1"
+        manifest6["version"] == "1.4.2"
         and manifest6["requires_jen"] == "7.4.0"
         and [m["version"] for m in manifest6["db_migrations"]] == [1, 2, 3, 4, 5]
         and manifest6["db_migrations"][3]["sql"] == "ALTER TABLE pr_state ADD COLUMN seen_family VARCHAR(12) NULL"
         and manifest6["db_migrations"][-1]["sql"].startswith("CREATE TABLE IF NOT EXISTS pr_held "),
-        "manifest: 1.4.1 needs Jen 7.4.0, keeps the ALTER of migration 4 and adds pr_held, guarded, as migration 5",
+        "manifest: 1.4.2 needs Jen 7.4.0, keeps the ALTER of migration 4 and adds pr_held, guarded, as migration 5",
     )
 
     # ── 1.4.1 (Q286 KE): an expiry held back for an IPv6 lease is looked at again ───────────────────────────────────
@@ -3248,14 +3248,22 @@ def main():
             state["applied"] == applied and state["held"] == left,
             f"_held_pass (KE): {what} (applied {state['applied']}, held {state['held']})",
         )
-    k, state = _held_world([A], ipv6=False)
-    k._tracked_macs = lambda: {A}
-    k._neighbor_pass = lambda tracked: set()
-    k._neighbor_tick()
-    check(
-        state["applied"] == [] and state["held"] == {A},
-        "_neighbor_tick (KE): with IPv6 off nothing held is read or changed",
-    )
+    for kwargs, seen, applied, left, what in (
+        ({"six": [A]}, set(), [(A, False)], set(), "an IPv6 lease is not looked at: no IPv4 lease, offline, hold gone"),
+        ({"four": [A], "six": [A]}, set(), [], set(), "an IPv4 lease keeps it online and ends the hold"),
+        ({}, {A}, [], set(), "a sighting ends the hold"),
+        ({"leases_error": True}, set(), [], {A}, "IPv4 leases that cannot be read keep the hold"),
+    ):
+        k, state = _held_world([A], ipv6=False, **kwargs)
+        k._leases6_by_mac = lambda macs: (_ for _ in ()).throw(AssertionError("kea-dhcp6 was asked"))
+        k._tracked_macs = lambda: {A}
+        k._neighbor_pass = lambda tracked, seen=seen: seen
+        k._neighbor_tick()
+        check(
+            state["applied"] == applied and state["held"] == left,
+            f"_neighbor_tick (LQ): with IPv6 off the held rows are judged on IPv4 alone - {what} "
+            f"(applied {state['applied']}, held {state['held']})",
+        )
 
     for ipv6, four, expect in ((True, [], [A]), (False, [], []), (True, [{"ip": "10.0.0.2"}], [])):
         k = load_plugin()
