@@ -1159,9 +1159,11 @@ def main():
         db = FakeDB([[{"mac": "aa:bb:cc:dd:ee:01", "online": 1, "misses": misses}]])
         m._get_db = lambda: db
         m._apply_transition = lambda mac, online, family=None: moved.append((mac, online))
+        # 1.4.2: every pass reads `pr_held` too (a hold made while IPv6 was on). No hold here, and the FakeDB's queued answer is the
+        # device's state, not a hold
+        m._held_macs = lambda: set()
         m._neighbor_tick()
-        # 1.4.2: every pass also reads `pr_held` (a hold made while IPv6 was on); it is not a statement about the device's state
-        return moved, [st for st in db.statements if "pr_held" not in st[1]], probed, len(tables) - len(answers)
+        return moved, db.statements, probed, len(tables) - len(answers)
 
     lease = {"aa:bb:cc:dd:ee:01": ("10.1.0.50", "phone")}
     moved, statements, probed, reads = neighbor_pass([stale, reachable], lease)
